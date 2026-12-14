@@ -20,7 +20,12 @@ def clipboard_set(text: str):
     for cmd in COPY_CMDS:
         if shutil.which(cmd[0]):
             try:
-                subprocess.run(cmd, input=text.encode("utf-8"), timeout=3)
+                # Not to the pane: an error (xclip without a display) would
+                # land on the screen. Not captured either: xclip and wl-copy
+                # leave a child serving the selection that holds a pipe open,
+                # so run() would wait out the timeout.
+                subprocess.run(cmd, input=text.encode("utf-8"), timeout=3,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except (OSError, subprocess.TimeoutExpired):
                 pass
             return
