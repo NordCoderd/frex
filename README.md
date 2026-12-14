@@ -120,6 +120,7 @@ Files and folders get type icons, coloured by language, as in IntelliJ, and so d
 | `o` / `Space` | open the file in the viewer, stay in the tree |
 | `d` | diff against HEAD in the viewer |
 | `e` | edit the file in the viewer |
+| `y` | copy the absolute path of the selected file or folder, like IntelliJ's Copy Absolute Path |
 | `p` | inline preview, `v` switches content/diff, `J`/`K` scroll |
 | `c` | changes only (like IntelliJ's Commit view) |
 | `b` | compare with the base branch, `main`, instead of HEAD (below) |

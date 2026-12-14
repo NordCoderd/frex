@@ -531,5 +531,51 @@ class Index(unittest.TestCase):
         self.assertEqual(files, [".gitignore", "a/b/two.txt", "a/one.txt"])
 
 
+class CopyPath(unittest.TestCase):
+    """y copies the selection's absolute path."""
+
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="frex-test-"))  # as the tree sees it
+        os.mkdir(os.path.join(self.d, "src"))
+        open(os.path.join(self.d, "src", "app.py"), "w").close()
+        self.app = t.App.__new__(t.App)
+        self.app.tree = t.Tree(self.d)
+        self.app.tree.expanded.add("src")
+        self.app.finder, self.app.drop, self.app.ask = None, None, None
+        self.app.rows, self.app.sel, self.app.top = [], 0, 0
+        self.app.keys = t.keys.KeyMap("tree", os.path.join(self.d, "keys.conf"))  # none: the defaults
+        self.app.rebuild()
+        self.copied, self.written = [], []
+        self.saved = t.clipboard.clipboard_set, t.sys.stdout
+        t.clipboard.clipboard_set = self.copied.append
+        t.sys.stdout = self
+
+    def tearDown(self):
+        t.clipboard.clipboard_set, t.sys.stdout = self.saved
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def write(self, s):
+        self.written.append(s)
+
+    def flush(self):
+        pass
+
+    def select(self, rel):
+        self.app.sel = [r.rel for r in self.app.rows].index(rel)
+
+    def test_y_copies_the_file(self):
+        self.select("src/app.py")
+        self.app.handle(ord("y"))
+        path = os.path.join(self.d, "src", "app.py")
+        self.assertEqual(self.copied, [path])
+        self.assertIn(t.clipboard.osc52(path), self.written)
+        self.assertEqual(self.app.msg, "Copied " + path)
+
+    def test_y_copies_the_folder(self):
+        self.select("src")
+        self.app.handle(ord("y"))
+        self.assertEqual(self.copied, [os.path.join(self.d, "src")])
+
+
 if __name__ == "__main__":
     unittest.main()

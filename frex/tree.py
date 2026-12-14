@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import icons  # noqa: E402  (next to this file)
 import keys  # noqa: E402
 import errlog  # noqa: E402
+import clipboard  # noqa: E402
 from gitbin import GIT  # noqa: E402
 
 # ---------------------------------------------------------------- git status
@@ -1414,6 +1415,8 @@ class App:
             self.edit_file(row)
         elif act == "diff" and row:
             self.show_diff(row)
+        elif act == "copy_path" and row:
+            self.copy_path(row.path)
         elif act == "preview":
             self.preview = not self.preview
         elif act == "preview_diff":
@@ -1655,6 +1658,13 @@ class App:
                 dirs.add(d)
                 d = os.path.dirname(d)
         return sorted(d + "/" for d in dirs)
+
+    def copy_path(self, path: str):
+        """Put a path on the clipboard, like IntelliJ's Copy Absolute Path."""
+        clipboard.clipboard_set(path)
+        sys.stdout.write(clipboard.osc52(path))  # and, via the terminal, to the machine you're sitting at
+        sys.stdout.flush()
+        self.say("Copied " + path)
 
     def copy_drop(self) -> None:
         target = self.drop_target()

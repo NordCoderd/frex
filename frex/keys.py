@@ -36,6 +36,7 @@ TREE = [
     ("peek", "o space", "open in the viewer, stay here"),
     ("edit", "e", "edit in the viewer"),
     ("diff", "d", "diff in the viewer"),
+    ("copy_path", "y", "copy the absolute path"),
     ("find", "/ ctrl+p", "go to file (name:42 for a line)"),
     ("changes", "c", "changed files only"),
     ("branch", "b", "compare with main / with HEAD"),
