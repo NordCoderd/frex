@@ -754,5 +754,83 @@ class DragStates(unittest.TestCase):
         self.assertEqual(link.focused, [])
 
 
+class RexLinkCalls(unittest.TestCase):
+    def setUp(self):
+        self.calls, self.real = [], t.drag.subprocess.run
+        self.answer = lambda args: subprocess.CompletedProcess(args, 0, '{"session_id": "s", "windows": []}', "")
+
+        def run(args, **kw):
+            self.calls.append((args, kw))
+            return self.answer(args)
+        t.drag.subprocess.run = run
+
+    def tearDown(self):
+        t.drag.subprocess.run = self.real
+
+    def test_view_parses_and_survives_failure(self):
+        link = d.RexLink("rex", "block:me")
+        self.assertEqual(link.view()["session_id"], "s")
+        self.assertEqual(self.calls[-1][0], ["rex", "api", "call", "-s", "block:me", "session.view", "{}"])
+        self.answer = lambda args: subprocess.CompletedProcess(args, 1, "", "no")
+        self.assertIsNone(link.view())
+
+        def boom(args):
+            raise subprocess.TimeoutExpired(args, 3)
+        self.answer = boom
+        self.assertIsNone(link.view())
+        self.assertTrue(all(kw.get("timeout") == 3 for _, kw in self.calls))
+
+    def test_paste_sends_a_paste_event(self):
+        link = d.RexLink("rex", "block:me")
+        self.assertTrue(link.paste("block:t", "/a/b.py "))
+        args = self.calls[-1][0]
+        self.assertEqual(args[:6], ["rex", "api", "call", "-s", "block:me", "block.event"])
+        sent = json.loads(args[-1])
+        self.assertEqual(sent["event"], {"type": "paste", "payload": {"text": "/a/b.py "}})
+        self.assertEqual(sent["block_id"], "block:t")
+
+    def test_failed_paste_is_false(self):   # Review Focus 5
+        link = d.RexLink("rex", "block:me")
+        self.answer = lambda args: subprocess.CompletedProcess(args, 1, "", "gone")
+        self.assertFalse(link.paste("block:t", "x "))
+
+        def boom(args):
+            raise OSError("no rex")
+        self.answer = boom
+        self.assertFalse(link.paste("block:t", "x "))
+        self.assertFalse(link.focus_now("block:t"))
+
+    def test_worker_never_overlaps_newest_focus_wins_and_drops_survive(self):
+        spans = []
+
+        def slow(args):
+            start = time.monotonic()
+            time.sleep(.05)
+            spans.append((start, time.monotonic(), args[-1]))
+            return subprocess.CompletedProcess(args, 0, "", "")
+        self.answer = slow
+        link = d.RexLink("rex", "block:me")
+        for b in "ABC":
+            link.focus(b)
+        link.drop(lambda: "done")
+        self.assertEqual(link.messages.get(timeout=2), "done")
+        done = [b for _, _, b in spans]
+        self.assertEqual(done[-1], "C")
+        self.assertNotIn("B", done)
+        self.assertTrue(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])))
+
+    def test_a_failing_job_does_not_stop_the_worker(self):
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state)
+        self.addCleanup(os.environ.pop, "XDG_STATE_HOME", None)
+        os.environ["XDG_STATE_HOME"] = state   # the traceback goes to a throwaway log
+        link = d.RexLink("rex", "block:me")
+        link.drop(lambda: 1 / 0)
+        link.drop(lambda: "still here")
+        self.assertEqual(link.messages.get(timeout=2), "still here")
+        with open(os.path.join(state, "frex", "errors.log")) as f:
+            self.assertIn("ZeroDivisionError", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

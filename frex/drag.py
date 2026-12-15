@@ -12,9 +12,18 @@ Clamping also makes the tree's own last column or row look the same as
 has moved away from the press: a click on a folder arrow at the edge stays a
 click.
 """
+import json
 import os
+import queue
 import shlex
+import subprocess
+import sys
 import threading
+import traceback
+from typing import Callable
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import errlog  # noqa: E402  (next to this file)
 
 # The order sides are tried in when several are reached at once (a corner).
 SIDES = ("right", "left", "bottom", "top")
@@ -22,6 +31,8 @@ SIDES = ("right", "left", "bottom", "top")
 NUDGE = 1e-4
 # How long a drop waits for the layout fetched at press.
 LAYOUT_WAIT = 1.0
+# No rex call may hold anything up for longer than this.
+TIMEOUT = 3
 
 
 def layout_rects(view: dict, me: str) -> "dict | None":
@@ -165,3 +176,71 @@ class Drag:
             return f"Pasted {os.path.basename(path)} into the next pane"
         link.focus_now(link.me)
         return "Couldn't paste into the next pane"
+
+
+class RexLink:
+    """The tree's calls to Rex for a drag: layout, focus and paste.
+
+    Focus and drops run one at a time on a worker thread: two `rex focus`
+    calls in flight at once can finish in either order (seen in testing),
+    leaving the frame on a pane the pointer has already left. A focus
+    request that a newer one has superseded is skipped. A drop's message
+    goes on `messages`, which the tree's main loop shows; the worker never
+    touches curses.
+    """
+
+    def __init__(self, rex: "str | None", me: "str | None"):
+        self.rex, self.me = rex, me
+        self.messages = queue.Queue()
+        self.todo = queue.Queue()
+        if rex and me:
+            threading.Thread(target=self.work, name="drag", daemon=True).start()
+
+    def run(self, *args: str) -> "subprocess.CompletedProcess | None":
+        try:
+            # Output is captured: anything rex prints would land on the tree.
+            return subprocess.run([self.rex, *args], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def view(self) -> "dict | None":
+        """The session's layout (session.view), or None if Rex can't say."""
+        r = self.run("api", "call", "-s", self.me, "session.view", "{}")
+        try:
+            view = json.loads(r.stdout) if r and r.returncode == 0 else None
+        except ValueError:
+            return None
+        return view if isinstance(view, dict) else None
+
+    def focus(self, block: str):
+        """Move Rex's focus to `block` soon; returns at once."""
+        self.todo.put(("focus", block))
+
+    def drop(self, job: "Callable[[], str]"):
+        """Run `job` on the worker after what's queued; its message goes on `messages`."""
+        self.todo.put(("drop", job))
+
+    def focus_now(self, block: str) -> bool:
+        r = self.run("focus", block)
+        return bool(r and r.returncode == 0)
+
+    def paste(self, block: str, text: str) -> bool:
+        """Paste `text` into `block` as if typed with bracketed paste; nothing is submitted."""
+        event = {"block_id": block, "event": {"type": "paste", "payload": {"text": text}}}
+        r = self.run("api", "call", "-s", self.me, "block.event", json.dumps(event))
+        return bool(r and r.returncode == 0)
+
+    def work(self):
+        while True:
+            kind, arg = self.todo.get()
+            try:
+                if kind == "drop":
+                    self.messages.put(arg())
+                else:
+                    with self.todo.mutex:
+                        newer = any(k == "focus" for k, _ in self.todo.queue)
+                    if not newer:
+                        self.focus_now(arg)
+            except Exception:
+                errlog.log("tree, drag", traceback.format_exc())
