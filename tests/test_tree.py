@@ -5,9 +5,11 @@ Run from the checkout:  python3 -m unittest discover -s tests
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -575,6 +577,181 @@ class CopyPath(unittest.TestCase):
         self.select("src")
         self.app.handle(ord("y"))
         self.assertEqual(self.copied, [os.path.join(self.d, "src")])
+# ---------------------------------------------------------------- dragging a path out
+
+d = t.drag
+SIDE = {"T": (0, 0, .25, 1), "A": (.25, 0, .75, 1)}
+SIDE_VIEW = {"session_id": "s", "windows": [{"layers": [{"layout": {
+    "rect": [0, 0, 1, 1], "split": {"direction": "horizontal", "ratio": .25,
+                                    "before": {"rect": [0, 0, .25, 1], "block_id": "T"},
+                                    "after": {"rect": [.25, 0, .75, 1], "block_id": "A"}}}}]}]}
+GRID = {"T": (0, 0, .25, 1), "M1": (.25, 0, .4, .5), "M2": (.25, .5, .4, .5), "R": (.65, 0, .35, 1)}
+STACK = {"P": (0, 0, 1, .333), "S": (0, .333, 1, .333), "F": (0, .667, 1, .334)}
+RIGHT = {"A": (0, 0, .7, 1), "T": (.7, 0, .3, 1)}
+UNDER = {"A": (0, 0, 1, .5), "T": (0, .5, 1, .5)}
+
+
+def view_of(rects):
+    """A session.view reply holding these panes, nested the way Rex nests splits."""
+    leaves = [{"rect": list(r), "block_id": b} for b, r in rects.items()]
+    node = leaves[0]
+    for leaf in leaves[1:]:
+        node = {"rect": [0, 0, 1, 1], "split": {"before": node, "after": leaf}}
+    return {"session_id": "s", "windows": [{"layers": [{"layout": node}]}]}
+
+
+class DropTarget(unittest.TestCase):
+    def test_layout_rects_flattens_the_split_tree(self):
+        self.assertEqual(d.layout_rects(SIDE_VIEW, "T"), SIDE)
+        self.assertIsNone(d.layout_rects(SIDE_VIEW, "nope"))
+
+    def test_every_side(self):
+        self.assertEqual(d.drop_target(SIDE, "T", (19, 12), (20, 24), "right"), "A")
+        self.assertEqual(d.drop_target(RIGHT, "T", (0, 10), (24, 24), "left"), "A")
+        self.assertEqual(d.drop_target(STACK, "P", (30, 7), (80, 8), "bottom"), "S")   # F doesn't touch P
+        self.assertEqual(d.drop_target(UNDER, "T", (30, 0), (80, 12), "top"), "A")
+
+    def test_along_the_edge_picks_the_pane(self):
+        self.assertEqual(d.drop_target(GRID, "T", (19, 3), (20, 24), "right"), "M1")
+        self.assertEqual(d.drop_target(GRID, "T", (19, 20), (20, 24), "right"), "M2")
+
+    def test_nothing_there(self):
+        self.assertIsNone(d.drop_target(SIDE, "T", (0, 10), (20, 24), "left"))   # the window's edge
+        self.assertIsNone(d.drop_target(SIDE, "T", (19, 10), (20, 24), None))
+
+
+class FakeLink:
+    """Stands in for RexLink: records focus calls and pastes, runs drops at once."""
+
+    def __init__(self, rects, me="T", gate=None):
+        self.rex, self.me = "rex", me
+        self.rects, self.gate = rects, gate
+        self.focused, self.pastes, self.said, self.jobs = [], [], [], []
+        self.paste_ok, self.hold = True, False
+
+    def view(self):
+        if self.gate:
+            self.gate.wait(2)
+        return view_of(self.rects) if self.rects else None
+
+    def focus(self, block):
+        self.focused.append(block)
+
+    focus_now = focus
+
+    def paste(self, block, text):
+        self.pastes.append((block, text))
+        return self.paste_ok
+
+    def drop(self, job):
+        self.jobs.append(job)
+        if not self.hold:
+            self.run_jobs()
+
+    def run_jobs(self):
+        while self.jobs:
+            self.said.append(self.jobs.pop(0)())
+
+
+class DragStates(unittest.TestCase):
+    def start(self, rects=SIDE, me="T", gate=None):
+        self.link = FakeLink(rects, me, gate)
+        self.g = d.Drag(self.link)
+        return self.g, self.link
+
+    def press(self, path, cell, size, wait=True):
+        self.g.press(path, cell, size)
+        if wait:
+            self.assertTrue(self.g.ready.wait(2))
+
+    def test_a_click_or_a_wiggle_inside_is_not_a_drag(self):
+        g, link = self.start()
+        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((10, 9))
+        self.assertIsNone(g.release((10, 9)))
+        self.assertEqual((link.pastes, link.focused, link.said), ([], [], []))
+        self.assertIsNone(g.path)
+
+    def test_drag_out_focuses_and_pastes(self):
+        g, link = self.start()
+        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9))
+        self.assertEqual(link.focused, ["A"])
+        self.assertIsNone(g.release((19, 9)))
+        self.assertEqual(link.pastes, [("A", "/p/a.py ")])
+        self.assertEqual(link.said, ["Pasted a.py into the next pane"])
+        self.assertEqual(link.focused[-1], "A")
+
+    def test_back_inside_then_release_cancels(self):   # Review Focus 1
+        g, link = self.start()
+        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.motion((10, 9))
+        self.assertEqual(link.focused, ["A", "T"])
+        self.assertEqual(g.release((10, 9)), "Drop cancelled")
+        self.assertEqual((link.pastes, link.said), ([], []))
+
+    def test_corner_goes_to_the_side_reached_last(self):   # from M1: down into M2, then right into R
+        g, link = self.start(GRID, me="M1")
+        self.press("/p/a.py", (5, 5), (40, 12)); g.motion((20, 11))
+        self.assertEqual(link.focused, ["M2"])
+        g.motion((39, 11))
+        self.assertEqual(link.focused, ["M2", "R"])
+        g.release((39, 11))
+        self.assertEqual(link.pastes, [("R", "/p/a.py ")])
+
+    def test_a_dead_end_side_keeps_the_target(self):   # right into A, then down to the window's bottom row
+        g, link = self.start()
+        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.motion((19, 23))
+        self.assertEqual(link.focused, ["A"])
+        g.release((19, 23))
+        self.assertEqual(link.pastes, [("A", "/p/a.py ")])
+
+    def test_a_click_at_the_trees_own_edge_stays_a_click(self):   # Review Focus 4: tree on the right
+        for press, moves in (((0, 5), [(1, 5), (0, 5)]), ((1, 5), [(0, 5)])):
+            g, link = self.start(RIGHT)
+            self.press("/p/dir", press, (24, 24))
+            for m in moves:
+                g.motion(m)
+            self.assertIsNone(g.release(moves[-1]))
+            self.assertEqual((link.pastes, link.focused), ([], []))
+
+    def test_a_press_near_the_edge_still_drags_once_it_moves(self):
+        g, link = self.start()
+        self.press("/p/a.py", (18, 9), (20, 24)); g.motion((19, 12))
+        self.assertEqual(link.focused, ["A"])
+
+    def test_layout_late_still_focuses_and_pastes(self):   # Review Focus 2
+        gate = threading.Event()
+        g, link = self.start(gate=gate)
+        link.hold = True
+        self.press("/p/a.py", (3, 9), (20, 24), wait=False); g.motion((19, 9))
+        self.assertEqual(link.focused, [])
+        self.assertIsNone(g.release((19, 9)))
+        gate.set(); link.run_jobs()
+        self.assertEqual(link.pastes, [("A", "/p/a.py ")])
+        self.assertEqual(link.focused[-1], "A")
+
+    def test_no_layout_at_all(self):   # Review Focus 5
+        g, link = self.start(rects=None)
+        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.release((19, 9))
+        self.assertEqual((link.said, link.pastes), (["Couldn't read the layout"], []))
+
+    def test_path_is_shell_quoted(self):   # Review Focus 3
+        g, link = self.start()
+        self.press("/p/my file's $x.py", (3, 9), (20, 24)); g.motion((19, 9)); g.release((19, 9))
+        self.assertEqual(link.pastes, [("A", shlex.quote("/p/my file's $x.py") + " ")])
+
+    def test_failed_paste_says_so(self):   # Review Focus 5
+        g, link = self.start()
+        link.paste_ok = False
+        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.release((19, 9))
+        self.assertEqual(link.said, ["Couldn't paste into the next pane"])
+        self.assertEqual(link.focused[-1], "T")
+
+    def test_without_rex_nothing_starts(self):   # Review Focus 5
+        g, link = self.start()
+        link.rex = None
+        g.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9))
+        self.assertIsNone(g.path)
+        self.assertIsNone(g.release((19, 9)))
+        self.assertEqual(link.focused, [])
 
 
 if __name__ == "__main__":

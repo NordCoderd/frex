@@ -1,0 +1,167 @@
+"""Dragging a row out of the tree: the path lands in the pane past the edge.
+
+Rex sends a drag's motion and release only to the pane the press was in, and
+clamps their coordinates to that pane's edges. So the tree can't see which
+pane the pointer is over. It can see which of its own edges the pointer was
+pushed against, and where along it, and that picks the neighbouring pane on
+that side. Around a corner the side reached last wins. A pane that doesn't
+touch the tree can't be reached.
+
+Clamping also makes the tree's own last column or row look the same as
+"past it". So a side the press was next to doesn't count until the pointer
+has moved away from the press: a click on a folder arrow at the edge stays a
+click.
+"""
+import os
+import shlex
+import threading
+
+# The order sides are tried in when several are reached at once (a corner).
+SIDES = ("right", "left", "bottom", "top")
+# How far past an edge, as a fraction of the window, the point we look up lies.
+NUDGE = 1e-4
+# How long a drop waits for the layout fetched at press.
+LAYOUT_WAIT = 1.0
+
+
+def layout_rects(view: dict, me: str) -> "dict | None":
+    """{block_id: (x, y, w, h)} for the layer of a session.view reply holding `me`."""
+    for window in view.get("windows") or []:
+        for layer in window.get("layers") or []:
+            rects = {}
+            todo = [layer.get("layout")]
+            while todo:
+                node = todo.pop()
+                if not isinstance(node, dict):
+                    continue
+                if node.get("block_id"):
+                    rects[node["block_id"]] = tuple(node.get("rect") or (0, 0, 0, 0))
+                split = node.get("split") or {}
+                todo += [split.get("before"), split.get("after")]
+            if me in rects:
+                return rects
+    return None
+
+
+def edges(cell: tuple, size: tuple) -> set:
+    """The sides of a pane of `size` (cols, lines) that `cell` (x, y) lies on."""
+    (x, y), (cols, lines) = cell, size
+    return {side for side, on in (("left", x <= 0), ("right", x >= cols - 1),
+                                  ("top", y <= 0), ("bottom", y >= lines - 1)) if on}
+
+
+def drop_target(rects: dict, me: str, cell: tuple, size: tuple, side: "str | None") -> "str | None":
+    """The pane just past `side` of `me`, level with `cell`; None if there's none."""
+    if side is None or me not in rects:
+        return None
+    x0, y0, w, h = rects[me]
+    (cx, cy), (cols, lines) = cell, size
+    px = x0 + (cx + .5) / max(cols, 1) * w
+    py = y0 + (cy + .5) / max(lines, 1) * h
+    if side == "right":
+        px = x0 + w + NUDGE
+    elif side == "left":
+        px = x0 - NUDGE
+    elif side == "bottom":
+        py = y0 + h + NUDGE
+    else:
+        py = y0 - NUDGE
+    for block, (bx, by, bw, bh) in rects.items():
+        if block != me and bx <= px < bx + bw and by <= py < by + bh:
+            return block
+    return None
+
+
+class Drag:
+    """One drag at a time: press arms it, motion aims, release drops or cancels.
+
+    `link` talks to Rex (RexLink). Its focus() and drop() return at once, so
+    the tree never waits on Rex; a drop's message comes back on link.messages.
+    """
+
+    def __init__(self, link: "object"):
+        self.link = link
+        self.path = None     # the pressed row's path while a drag is armed
+        self.left = False    # the pointer has been past an edge in this drag
+        self.side = None     # the side reached last that has a pane past it
+        self.ready = threading.Event()  # set when the layout fetch is done
+
+    def press(self, path: str, cell: tuple, size: tuple):
+        """Arm a drag of `path`, pressed at `cell` in a pane of `size`."""
+        if not (self.link.rex and self.link.me):
+            return  # outside Rex there's nowhere to drop
+        self.path, self.start, self.size = path, cell, size
+        self.left, self.side, self.focused = False, None, None
+        self.seen = set()
+        # Sides within a cell of the press count only once the pointer moves away.
+        x, y = cell
+        self.near = edges(cell, size) | edges((x - 1, y - 1), size) | edges((x + 1, y + 1), size)
+        self.got, self.ready = {}, threading.Event()
+        threading.Thread(target=self.fetch, args=(self.got, self.ready), daemon=True).start()
+
+    def fetch(self, got: dict, ready: threading.Event):
+        """Read the layout on a thread; a newer press has its own `got`."""
+        view = self.link.view()
+        got["rects"] = layout_rects(view, self.link.me) if view else None
+        ready.set()
+
+    def target(self, side: "str | None", cell: tuple) -> "str | None":
+        rects = self.got.get("rects")
+        return drop_target(rects, self.link.me, cell, self.size, side) if rects else None
+
+    def motion(self, cell: tuple):
+        """The pointer moved (clamped to the tree's pane) with the button held."""
+        if self.path is None:
+            return
+        self.cell = cell
+        x, y = cell
+        if self.near and (abs(x - self.start[0]) > 1 or abs(y - self.start[1]) > 1):
+            self.near = set()
+        now = edges(cell, self.size) - self.near
+        known = self.got.get("rects") is not None
+        for side in SIDES:
+            # A newly reached side becomes the last one, unless nothing is past it.
+            if side in now - self.seen and (not known or self.target(side, cell)):
+                self.side = side
+        if self.side not in now:
+            self.side = next((s for s in SIDES if s in now and (not known or self.target(s, cell))), None)
+        self.seen = now
+        self.left = self.left or self.side is not None
+        want = self.target(self.side, cell) if self.side else (self.link.me if self.left else None)
+        if want and want != self.focused:
+            self.focused = want
+            self.link.focus(want)
+
+    def release(self, cell: tuple) -> "str | None":
+        """Let go: a message for the tree's bottom line, or None (a click, or a drop under way)."""
+        if self.path is None:
+            return None
+        self.motion(cell)
+        path, self.path = self.path, None
+        if not self.left:
+            return None
+        if self.side is None:
+            return "Drop cancelled"  # motion() already put focus back on the tree
+        job = (path, cell, self.size, self.side, self.got, self.ready)
+        self.link.drop(lambda: self.drop(*job))
+        return None
+
+    def drop(self, path: str, cell: tuple, size: tuple, side: str, got: dict, ready: threading.Event) -> str:
+        """Runs on the link's worker: focus the target and paste the path there."""
+        link = self.link
+        ready.wait(LAYOUT_WAIT)
+        rects = got.get("rects")
+        if not rects:
+            return "Couldn't read the layout"
+        target = drop_target(rects, link.me, cell, size, side)
+        if target is None:  # the side was picked before the layout came in
+            target = next(filter(None, (drop_target(rects, link.me, cell, size, s)
+                                        for s in SIDES if s in edges(cell, size))), None)
+        if target is None:
+            link.focus_now(link.me)
+            return "Drop cancelled"
+        link.focus_now(target)
+        if link.paste(target, shlex.quote(path) + " "):
+            return f"Pasted {os.path.basename(path)} into the next pane"
+        link.focus_now(link.me)
+        return "Couldn't paste into the next pane"

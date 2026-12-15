@@ -31,6 +31,7 @@ from urllib.parse import unquote, urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import icons  # noqa: E402  (next to this file)
 import keys  # noqa: E402
+import drag  # noqa: E402
 import errlog  # noqa: E402
 import clipboard  # noqa: E402
 from gitbin import GIT  # noqa: E402
