@@ -85,7 +85,10 @@ def drop_target(rects: dict, me: str, cell: tuple, size: tuple, side: "str | Non
 
 
 class Drag:
-    """One drag at a time: press arms it, motion aims, release drops or cancels.
+    """One drag at a time: press arms it, motion aims, release drops.
+
+    Letting go with nowhere to drop (back inside the tree, or past an edge
+    with no pane) does nothing: focus is already back on the tree.
 
     `link` talks to Rex (RexLink). Its focus() and drop() return at once, so
     the tree never waits on Rex; a drop's message comes back on link.messages.
@@ -150,20 +153,17 @@ class Drag:
             self.focused = want
             self.link.focus(want)
 
-    def release(self, cell: tuple) -> "str | None":
-        """Let go: a message for the tree's bottom line, or None (a click, or a drop under way)."""
+    def release(self, cell: tuple):
+        """Let go: hand the drop to the link's worker, if there's somewhere to drop."""
         if self.path is None:
-            return None
+            return
         self.motion(cell)
         path, self.path = self.path, None
-        if not self.left:
-            return None
-        if self.side is None:
-            return "Drop cancelled"  # motion() already put focus back on the tree
-        self.link.drop(partial(self.drop, path, cell, self.size, self.side, self.got, self.ready))
-        return None
+        if self.side is not None:
+            self.link.drop(partial(self.drop, path, cell, self.size, self.side, self.got, self.ready))
 
-    def drop(self, path: str, cell: tuple, size: tuple, side: str, got: dict, ready: threading.Event) -> str:
+    def drop(self, path: str, cell: tuple, size: tuple, side: str, got: dict,
+             ready: threading.Event) -> "str | None":
         """Runs on the link's worker: focus the target and paste the path there."""
         link = self.link
         ready.wait(LAYOUT_WAIT)
@@ -176,7 +176,7 @@ class Drag:
                                         for s in SIDES if s in edges(cell, size))), None)
         if target is None:
             link.focus_now(link.me)
-            return "Drop cancelled"
+            return None
         link.focus_now(target)
         if link.paste(target, shlex.quote(path) + " "):
             return f"Pasted {os.path.basename(path)} into the next pane"
@@ -223,8 +223,8 @@ class RexLink:
         """Move Rex's focus to `block` soon; returns at once."""
         self.todo.put(("focus", block))
 
-    def drop(self, job: "Callable[[], str]"):
-        """Run `job` on the worker after what's queued; its message goes on `messages`."""
+    def drop(self, job: "Callable[[], str | None]"):
+        """Run `job` on the worker after what's queued; its message, if any, goes on `messages`."""
         self.todo.put(("drop", job))
 
     def focus_now(self, block: str) -> bool:
@@ -242,7 +242,9 @@ class RexLink:
             kind, arg = self.todo.get()
             try:
                 if kind == "drop":
-                    self.messages.put(arg())
+                    msg = arg()
+                    if msg:
+                        self.messages.put(msg)
                 else:
                     with self.todo.mutex:
                         newer = any(k == "focus" for k, _ in self.todo.queue)

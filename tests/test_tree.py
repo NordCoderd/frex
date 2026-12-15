@@ -678,7 +678,7 @@ class DragStates(unittest.TestCase):
     def test_a_click_or_a_wiggle_inside_is_not_a_drag(self):
         g, link = self.start()
         self.press("/p/a.py", (3, 9), (20, 24)); g.motion((10, 9))
-        self.assertIsNone(g.release((10, 9)))
+        g.release((10, 9))
         self.assertEqual((link.pastes, link.focused, link.said), ([], [], []))
         self.assertIsNone(g.path)
 
@@ -686,17 +686,17 @@ class DragStates(unittest.TestCase):
         g, link = self.start()
         self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9))
         self.assertEqual(link.focused, ["A"])
-        self.assertIsNone(g.release((19, 9)))
+        g.release((19, 9))
         self.assertEqual(link.pastes, [("A", "/p/a.py ")])
         self.assertEqual(link.said, ["Pasted a.py into the next pane"])
         self.assertEqual(link.focused[-1], "A")
 
-    def test_back_inside_then_release_cancels(self):   # Review Focus 1
+    def test_back_inside_then_release_does_nothing(self):   # Review Focus 1
         g, link = self.start()
         self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.motion((10, 9))
         self.assertEqual(link.focused, ["A", "T"])
-        self.assertEqual(g.release((10, 9)), "Drop cancelled")
-        self.assertEqual((link.pastes, link.said), ([], []))
+        g.release((10, 9))
+        self.assertEqual((link.pastes, link.said, link.focused), ([], [], ["A", "T"]))
 
     def test_corner_goes_to_the_side_reached_last(self):   # from M1: down into M2, then right into R
         g, link = self.start(GRID, me="M1")
@@ -725,7 +725,7 @@ class DragStates(unittest.TestCase):
             self.press("/p/dir", press, (24, 24))
             for m in moves:
                 g.motion(m)
-            self.assertIsNone(g.release(moves[-1]))
+            g.release(moves[-1])
             self.assertEqual((link.pastes, link.focused), ([], []))
 
     def test_a_press_near_the_edge_still_drags_once_it_moves(self):
@@ -739,7 +739,7 @@ class DragStates(unittest.TestCase):
         link.hold = True
         self.press("/p/a.py", (3, 9), (20, 24), wait=False); g.motion((19, 9))
         self.assertEqual(link.focused, [])
-        self.assertIsNone(g.release((19, 9)))
+        g.release((19, 9))
         gate.set(); link.run_jobs()
         self.assertEqual(link.pastes, [("A", "/p/a.py ")])
         self.assertEqual(link.focused[-1], "A")
@@ -766,7 +766,7 @@ class DragStates(unittest.TestCase):
         link.rex = None
         g.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9))
         self.assertIsNone(g.path)
-        self.assertIsNone(g.release((19, 9)))
+        g.release((19, 9))
         self.assertEqual(link.focused, [])
 
 
@@ -847,7 +847,7 @@ class FakeDrag:
     """Records what the tree tells the drag."""
 
     def __init__(self):
-        self.calls, self.path, self.answer = [], None, None
+        self.calls, self.path, self.fail = [], None, None
         self.link = types.SimpleNamespace(messages=queue.Queue())
 
     def press(self, path, cell, size):
@@ -860,9 +860,8 @@ class FakeDrag:
     def release(self, cell):
         self.calls.append(("release", cell))
         self.path = None
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
+        if self.fail:
+            raise self.fail
 
 
 class DragFromTree(unittest.TestCase):
@@ -887,14 +886,13 @@ class DragFromTree(unittest.TestCase):
         self.app.mouse()
 
     def test_press_motion_release_go_to_the_drag(self):
-        self.app.drag.answer = "Drop cancelled"
         self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
         self.mouse(39, 2, t.curses.REPORT_MOUSE_POSITION)
         self.mouse(39, 2, t.curses.BUTTON1_RELEASED)
         self.assertEqual(self.app.drag.calls, [("press", "/p/src/a.py", (10, 2), (40, 24)),
                                                ("motion", (39, 2)), ("release", (39, 2))])
         self.assertEqual(self.app.sel, 1)                      # the press still selects the row
-        self.assertEqual(self.app.msg, "Drop cancelled")
+        self.assertEqual(self.app.msg, "")                     # nothing to say about a drop
 
     def test_click_still_opens_on_double_click(self):
         for _ in range(2):
@@ -924,7 +922,7 @@ class DragFromTree(unittest.TestCase):
 
     def test_failed_drag_call_never_raises(self):   # Review Focus 5
         throwaway_state(self)
-        self.app.drag.answer = RuntimeError("rex went away")
+        self.app.drag.fail = RuntimeError("rex went away")
         self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
         self.mouse(39, 2, t.curses.BUTTON1_RELEASED)
         self.assertEqual(self.app.msg, "Drag failed")

@@ -1833,9 +1833,7 @@ class App:
             if bstate & curses.BUTTON1_PRESSED:
                 self.drag.press(path, (x, y), size)
             elif bstate & curses.BUTTON1_RELEASED:
-                msg = self.drag.release((x, y))
-                if msg:
-                    self.say(msg)
+                self.drag.release((x, y))
             else:
                 self.drag.motion((x, y))
         except Exception:

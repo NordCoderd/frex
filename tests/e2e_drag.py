@@ -109,7 +109,7 @@ def main() -> int:
                     assert "frex-e2e" not in "".join(rig.screen(rig.target)), "something was pasted"
                 if said:
                     until(f"'{said}' in the tree", lambda: any(said in line for line in rig.screen(rig.tree)))
-                print("PASS", name, said or "(click)")
+                print("PASS", name, said or "(nothing pasted)")
             except AssertionError as e:
                 failed += 1
                 print("FAIL", name, e)
@@ -122,7 +122,7 @@ def main() -> int:
         case("my file.txt", [(PRESS, 3, None), (MOVE, 8, None), (MOVE, edge, None), (RELEASE, edge, None)],
              shlex.quote(spaced), "Pasted my file.txt")
         case("app.py", [(PRESS, 3, None), (MOVE, edge, None), (MOVE, 5, None), (RELEASE, 5, None)],
-             None, "Drop cancelled")
+             None, "")
         case("app.py", [(PRESS, edge, None), (RELEASE, edge, None)], None, "")
     finally:
         rig.close()
