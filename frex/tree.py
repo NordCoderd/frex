@@ -27,7 +27,6 @@ import tempfile
 import threading
 import time
 import traceback
-from typing import Callable
 from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -934,15 +933,8 @@ PALETTE = {
     CONFLICT: (203, curses.COLOR_MAGENTA),
     DELETED: (245, curses.COLOR_WHITE),
 }
-# More colour pairs, numbered after the palette's. DRAGGED is the row you're
-# holding while dragging it out: bold black on yellow.
 DIM, HEAD, DIFF_ADD, DIFF_DEL, DIFF_HUNK, DRAGGED = 20, 21, 22, 23, 24, 25
-
-# xterm mouse tracking modes. The terminal keeps one at a time, and turning any
-# of them off (?1003l) turns the mouse off entirely, clicks too: so frex only
-# ever switches from one to the other.
-MOUSE_BUTTON_EVENTS = "\x1b[?1002h"  # clicks, plus motion while a button is held
-MOUSE_ANY_MOTION = "\x1b[?1003h"  # clicks, plus every move of the pointer
+MOUSE_BUTTON_EVENTS, MOUSE_ANY_MOTION = "\x1b[?1002h", "\x1b[?1003h"  # xterm modes; never ?1003l, it stops clicks too
 
 LEGEND = [
     (ADDED, "added"), (MODIFIED, "modified"), (UNVERSIONED, "unversioned"),
@@ -990,7 +982,6 @@ class App:
         self.tree.show_ignored = load_settings().get("show_ignored", True)
         self.line_counts = load_settings().get("line_counts", True)
         self.viewer = Viewer(follow)
-        # Press a row and drag it out across an edge: its path lands in the pane there.
         self.drag = drag.Drag(drag.RexLink(self.viewer.bin, self.viewer.me))
         self.rows = []
         self.sel = 0
@@ -1049,7 +1040,6 @@ class App:
         curses.curs_set(0)
         curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
         curses.mouseinterval(0)
-        # Motion while a button is held, so a row can be dragged out of the tree.
         sys.stdout.write(MOUSE_BUTTON_EVENTS)
         self.scr.timeout(150)
         # Bracketed paste: a file dropped from Finder arrives as one paste of its
@@ -1316,12 +1306,8 @@ class App:
         self.rebuild(keep=state.get("sel"))
 
     def show_drag_messages(self):
-        """What became of a drop: the worker can't draw, so it leaves a message."""
-        while True:
-            try:
-                self.say(self.drag.link.messages.get_nowait())
-            except queue.Empty:
-                break
+        while not self.drag.link.messages.empty():  # the drag's worker can't draw
+            self.say(self.drag.link.messages.get_nowait())
 
     def poll(self):
         if self.code.ready():
@@ -1441,8 +1427,10 @@ class App:
             self.edit_file(row)
         elif act == "diff" and row:
             self.show_diff(row)
-        elif act == "copy_path" and row:
-            self.copy_path(row.path)
+        elif act == "copy_path" and row:  # to the clipboard here, and via the terminal where you sit
+            clipboard.clipboard_set(row.path)
+            print(clipboard.osc52(row.path), end="", flush=True)
+            self.say("Copied " + row.path)
         elif act == "preview":
             self.preview = not self.preview
         elif act == "preview_diff":
@@ -1641,7 +1629,6 @@ class App:
         self.track_motion(True)
 
     def track_motion(self, on: bool):
-        # Motion ends by going back to button events, which dragging a row out needs.
         sys.stdout.write(MOUSE_ANY_MOTION if on else MOUSE_BUTTON_EVENTS)
         sys.stdout.flush()
 
@@ -1682,13 +1669,6 @@ class App:
                 dirs.add(d)
                 d = os.path.dirname(d)
         return sorted(d + "/" for d in dirs)
-
-    def copy_path(self, path: str):
-        """Put a path on the clipboard, like IntelliJ's Copy Absolute Path."""
-        clipboard.clipboard_set(path)
-        sys.stdout.write(clipboard.osc52(path))  # and, via the terminal, to the machine you're sitting at
-        sys.stdout.flush()
-        self.say("Copied " + path)
 
     def copy_drop(self) -> None:
         target = self.drop_target()
@@ -1794,14 +1774,9 @@ class App:
             self.aim_drop(x, y)
             if bstate & curses.REPORT_MOUSE_POSITION:
                 return  # just the move; a click goes on as a click
-        if self.drag.path is not None:
-            # A row is held: moving and letting go belong to the drag.
-            if bstate & curses.BUTTON1_RELEASED:
-                self.drag_step(self.drag.release, (x, y))
-                return
-            if bstate & curses.REPORT_MOUSE_POSITION:
-                self.drag_step(self.drag.motion, (x, y))
-                return
+        if self.drag.path is not None and bstate & (curses.BUTTON1_RELEASED | curses.REPORT_MOUSE_POSITION):
+            self.drag_step(self.drag.release if bstate & curses.BUTTON1_RELEASED else self.drag.motion, (x, y))
+            return
         if bstate & curses.BUTTON4_PRESSED:
             if self.preview and x >= self.tree_width():
                 self.preview_scroll = max(0, self.preview_scroll - 3)
@@ -1819,8 +1794,7 @@ class App:
         i = self.top + y - 1
         if y < 1 or i >= len(self.rows) or x >= self.tree_width():
             return
-        # Read before the click: toggling a folder rebuilds the rows.
-        path = self.rows[i].path
+        path = self.rows[i].path  # before the click: toggling a folder rebuilds the rows
         last, at = self.last_click
         now = time.time()
         if i == self.sel and last == i and now - at < 0.6:
@@ -1835,13 +1809,10 @@ class App:
         else:
             self.sel = i
             self.last_click = (i, now)
-        if self.drop is None and bstate & curses.BUTTON1_PRESSED:
-            # Any press may be the start of dragging the row out.
-            h, w = self.scr.getmaxyx()
-            self.drag_step(self.drag.press, path, (x, y), (w, h))
+        if self.drop is None and bstate & curses.BUTTON1_PRESSED:  # any press may start a drag
+            self.drag_step(self.drag.press, path, (x, y), self.scr.getmaxyx()[::-1])
 
-    def drag_step(self, step: "Callable[..., None]", *args: object):
-        """Hand a press, motion or release to the drag; a failure there is only a message."""
+    def drag_step(self, step: "object", *args: object):
         try:
             step(*args)
         except Exception:
@@ -1969,16 +1940,8 @@ class App:
         for y, row in enumerate(self.rows[self.top:self.top + hgt], start=1):
             kind, code = st.of(row.rel, row.is_dir)
             attr = self.attr.get(kind, 0) if kind is not None else 0
-            held = self.drag.path == row.path  # being dragged out
-            selected = self.top + y - 1 == self.sel
-            if held:
-                attr = self.attr.get(DRAGGED, curses.A_REVERSE)
-            elif selected:
-                attr |= curses.A_REVERSE
-            # A bar: the row's colours fill it edge to edge, and everything on it
-            # (icon, line counts) takes them, not its own.
-            bar = held or selected
-            if bar:
+            if selected := (held := self.drag.path == row.path) or self.top + y - 1 == self.sel:  # held: dragged out
+                attr = self.attr.get(DRAGGED, curses.A_REVERSE) if held else attr | curses.A_REVERSE
                 # Fill with the row's own colours, so the bar is one colour from
                 # edge to edge, not the name's colour on a default-coloured bar.
                 self.put(y, 0, " " * width, attr, width)
@@ -1993,9 +1956,9 @@ class App:
             if glyph:
                 # Selected: the icon takes the row's colours. Reversing its own
                 # colour would paint a block of it behind the glyph.
-                icon_attr = attr if bar else (gattr or attr)
+                icon_attr = attr if selected else (gattr or attr)
                 self.put(y, len(lead), glyph, icon_attr, width - 3 - len(lead))
-                if not bar:
+                if not selected:
                     self.exact_icon(y, len(lead), glyph, width - 3)
             x = len(lead) + len(glyph)
             # A long name stops a column short of the git code and ends in …,
@@ -2011,16 +1974,16 @@ class App:
                 text = (plus + " " + minus).strip()
                 sx = width - 4 - len(text)
                 if sx > x + len(name):  # only beside the name, never over it
-                    self.put(y, sx, plus, attr if bar else self.attr.get(DIFF_ADD, 0), len(plus))
+                    self.put(y, sx, plus, attr if selected else self.attr.get(DIFF_ADD, 0), len(plus))
                     if minus:
                         self.put(y, sx + len(text) - len(minus), minus,
-                                 attr if bar else self.attr.get(DIFF_DEL, 0), len(minus))
+                                 attr if selected else self.attr.get(DIFF_DEL, 0), len(minus))
             elif not row.is_dir and not row.deleted:
                 # Binary files have no line counts; their size goes there instead.
                 size = self.sizes.of(row.path)
                 sx = width - 4 - len(size) if size else 0
                 if size and sx > x + len(name):
-                    self.put(y, sx, size, attr if bar else self.attr.get(DIM, 0), len(size))
+                    self.put(y, sx, size, attr if selected else self.attr.get(DIM, 0), len(size))
             if code:
                 self.put(y, width - 3, code, attr, 3)
 
