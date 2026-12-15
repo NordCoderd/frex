@@ -1,89 +1,24 @@
-#!/usr/bin/env python3
-"""End-to-end check of dragging a path out of the tree, in a real Rex.
-
-Starts a background Rex session holding a tree and a shell to its right,
-types mouse reports into the tree (the X10 encoding curses asks for), and
-reads the shell's screen to see what was pasted. The session is removed at
-the end. Needs a running Rex; prints SKIP without one.
-
-It can't show what Rex itself sends for a real pointer drag (the encoding,
-the clamping at the pane's edge): that needs a person with a mouse.
-
-    python3 tests/e2e_drag.py
-"""
-import json
-import os
-import shlex
-import shutil
-import subprocess
-import sys
-import tempfile
-import time
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-TREE = os.path.join(HERE, "..", "frex", "tree.py")
+"""End-to-end drag check in a real Rex: types X10 mouse reports into a tree in a background
+session and reads what the shell to its right got pasted. Prints SKIP without rex."""
+import json, os, shlex, shutil, subprocess, sys, tempfile, time
+TREE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frex", "tree.py")
 PRESS, MOVE, RELEASE = 0, 32, 3
 
-
-def rex(*args: str) -> str:
+def rex(*args):
     r = subprocess.run(["rex", *args], capture_output=True, text=True, timeout=10)
     if r.returncode:
         raise RuntimeError(f"rex {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout
 
-
-def until(what: str, check: "callable", wait: float = 8) -> "object":
-    end = time.time() + wait
+def until(what, check):
+    end = time.time() + 8
     while time.time() < end:
-        got = check()
-        if got:
+        if got := check():
             return got
         time.sleep(0.1)
     raise AssertionError(f"timed out waiting for {what}")
 
-
-class Rig:
-    def __init__(self):
-        self.sid = None  # set once the session exists, so close() knows what to remove
-
-    def open(self, repo: str):
-        made = json.loads(rex("new", "frex-e2e", "--json", "--cwd", repo, "--shell", "none",
-                              "--", sys.executable, TREE, repo))
-        self.sid = made["session_id"]
-        self.tree = made["initial_windows"][0]["block_ids"][0]
-        made = json.loads(rex("split", "-s", self.sid, "-b", self.tree, "--split", "right",
-                              "--ratio", "70", "--focus=false", "--json", "--shell", "none",
-                              "--", "/bin/sh"))
-        self.target = made["block_ids"][0]
-        size = json.loads(rex("api", "call", "-s", self.sid, "com.superlogical.terminal.size",
-                              json.dumps({"block_id": self.tree})))
-        self.cols, self.lines = size["columns"], size["rows"]
-        # X10 can't carry a column past 94 safely through `write` (bytes above 127).
-        assert self.cols < 95, f"the tree pane is {self.cols} columns wide; X10 tops out at 94"
-
-    def screen(self, block: str) -> "list[str]":
-        return rex("capture", "-s", self.sid, "-b", block).splitlines()
-
-    def row(self, name: str) -> int:
-        return until(f"the tree to show {name}",
-                     lambda: next((y for y, line in enumerate(self.screen(self.tree)) if name in line), None))
-
-    def mouse(self, *events: "tuple[int, int, int]"):
-        for b, x, y in events:
-            data = "\x1b[M" + chr(32 + b) + chr(33 + x) + chr(33 + y)
-            rex("block", "call", "-s", self.sid, "-b", self.tree, "write", json.dumps({"data": data}))
-            time.sleep(0.08)
-
-    def clear_target(self):
-        rex("block", "call", "-s", self.sid, "-b", self.target, "write", json.dumps({"data": "\x15"}))
-        time.sleep(0.2)
-
-    def close(self):
-        if self.sid:
-            subprocess.run(["rex", "kill", self.sid], capture_output=True, timeout=10)
-
-
-def main() -> int:
+def main():
     if not shutil.which("rex"):
         print("SKIP: no rex")
         return 0
@@ -91,44 +26,42 @@ def main() -> int:
     for name in ("app.py", "my file.txt"):
         open(os.path.join(repo, name), "w").close()
     subprocess.run(["git", "init", "-q", repo], check=True)
-    rig, failed = Rig(), 0
+    sid, failed = None, 0
     try:
-        rig.open(repo)
-        edge = rig.cols - 1
-
-        def case(name: str, events: list, pasted: "str | None", said: str):
-            nonlocal failed
-            rig.clear_target()
-            y = rig.row(name)
-            rig.mouse(*[(b, x, y if dy is None else dy) for b, x, dy in events])
+        made = json.loads(rex("new", "frex-e2e", "--json", "--cwd", repo, "--shell", "none", "--", sys.executable, TREE, repo))
+        sid, tree = made["session_id"], made["initial_windows"][0]["block_ids"][0]
+        shell = json.loads(rex("split", "-s", sid, "-b", tree, "--split", "right", "--ratio", "70", "--focus=false", "--json", "--shell", "none", "--", "/bin/sh"))["block_ids"][0]
+        edge = json.loads(rex("api", "call", "-s", sid, "com.superlogical.terminal.size", json.dumps({"block_id": tree})))["columns"] - 1
+        assert edge < 94, f"the tree pane is {edge + 1} columns wide; X10 tops out at 94"
+        screen = lambda block: rex("capture", "-s", sid, "-b", block).splitlines()
+        write = lambda block, data, pause: (rex("block", "call", "-s", sid, "-b", block, "write", json.dumps({"data": data})), time.sleep(pause))
+        for name, events, pasted, said in [
+            ("app.py", [(PRESS, 3), (MOVE, edge), (RELEASE, edge)], os.path.join(repo, "app.py") + " ", "Pasted app.py"),
+            ("my file.txt", [(PRESS, 3), (MOVE, 8), (MOVE, edge), (RELEASE, edge)], shlex.quote(os.path.join(repo, "my file.txt")), "Pasted my file.txt"),
+            ("app.py", [(PRESS, 3), (MOVE, edge), (MOVE, 5), (RELEASE, 5)], None, ""),
+            ("app.py", [(PRESS, edge), (RELEASE, edge)], None, ""),
+        ]:
+            write(shell, "\x15", 0.2)  # Ctrl-U clears the shell's line
+            y = until(f"the tree to show {name}", lambda: next((y for y, line in enumerate(screen(tree)) if name in line), None))
+            for b, x in events:
+                write(tree, "\x1b[M" + chr(32 + b) + chr(33 + x) + chr(33 + y), 0.08)
             try:
-                if pasted:
-                    until(f"{pasted} in the shell", lambda: pasted in "".join(rig.screen(rig.target)))
+                if pasted:  # the shell wraps long paths, so look at its lines joined
+                    until(f"{pasted} in the shell", lambda: pasted in "".join(screen(shell)))
+                    until(f"'{said}' in the tree", lambda: said in "\n".join(screen(tree)))
                 else:
                     time.sleep(1)
-                    assert "frex-e2e" not in "".join(rig.screen(rig.target)), "something was pasted"
-                if said:
-                    until(f"'{said}' in the tree", lambda: any(said in line for line in rig.screen(rig.tree)))
+                    assert "frex-e2e" not in "".join(screen(shell)), "something was pasted"
                 print("PASS", name, said or "(nothing pasted)")
             except AssertionError as e:
                 failed += 1
-                print("FAIL", name, e)
-                print("  tree:  ", [line for line in rig.screen(rig.tree) if line.strip()][-1:])
-                print("  shell: ", [line for line in rig.screen(rig.target) if line.strip()])
-
-        app, spaced = os.path.join(repo, "app.py"), os.path.join(repo, "my file.txt")
-        case("app.py", [(PRESS, 3, None), (MOVE, edge, None), (RELEASE, edge, None)],
-             app + " ", "Pasted app.py")
-        case("my file.txt", [(PRESS, 3, None), (MOVE, 8, None), (MOVE, edge, None), (RELEASE, edge, None)],
-             shlex.quote(spaced), "Pasted my file.txt")
-        case("app.py", [(PRESS, 3, None), (MOVE, edge, None), (MOVE, 5, None), (RELEASE, 5, None)],
-             None, "")
-        case("app.py", [(PRESS, edge, None), (RELEASE, edge, None)], None, "")
+                print(f"FAIL {name} {e}", f"  tree:   {[line for line in screen(tree) if line.strip()][-1:]}",
+                      f"  shell:  {[line for line in screen(shell) if line.strip()]}", sep="\n")
     finally:
-        rig.close()
+        if sid:
+            subprocess.run(["rex", "kill", sid], capture_output=True, timeout=10)
         shutil.rmtree(repo, ignore_errors=True)
     return 1 if failed else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

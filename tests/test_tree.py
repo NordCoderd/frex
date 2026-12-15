@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 import queue
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +13,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("tree", os.path.join(HERE, "..", "frex", "tree.py"))
@@ -371,20 +371,14 @@ class NarrowRows(unittest.TestCase):
         for name in ("a.py", "b.py"):
             open(os.path.join(d, name), "w").close()
         app = t.App.__new__(t.App)
-        app.scr, app.tree = Screen(6, 30), t.Tree(d)
-        app.tree.status = t.Status()
-        app.finder, app.rows, app.sel, app.top = None, [], 0, 0
-        app.attr = {t.DRAGGED: 1 << 20}
+        app.scr, app.tree, app.finder, app.rows, app.sel, app.top = Screen(6, 30), t.Tree(d), None, [], 0, 0
+        app.tree.status, app.attr, app.sizes = t.Status(), {t.DRAGGED: 1 << 20}, t.BinarySizes()
         app.show_icons, app.line_counts, app.overlay, app.help = False, True, [], False
-        app.sizes = t.BinarySizes()
         app.rebuild()
-        app.drag = types.SimpleNamespace(path=os.path.join(d, "b.py"))   # held, not selected
-        drawn = []
+        app.drag, drawn = types.SimpleNamespace(path=os.path.join(d, "b.py")), []   # held, not selected
         app.put = lambda y, x, text, attr=0, width=None: drawn.append((y, text, attr))
         app.draw_tree(30)
-        held = [(text, attr) for y, text, attr in drawn if y == 2]
-        self.assertIn((" " * 30, 1 << 20), held)                       # the whole row is filled
-        self.assertIn(("b.py", 1 << 20), held)
+        self.assertLessEqual({(2, " " * 30, 1 << 20), (2, "b.py", 1 << 20)}, set(drawn))   # the whole row is filled
         self.assertFalse(any(attr & 1 << 20 for y, _, attr in drawn if y == 1))
 
 
@@ -560,69 +554,38 @@ class Index(unittest.TestCase):
 
 
 class CopyPath(unittest.TestCase):
-    """y copies the selection's absolute path."""
-
-    def setUp(self):
-        self.d = os.path.realpath(tempfile.mkdtemp(prefix="frex-test-"))  # as the tree sees it
-        os.mkdir(os.path.join(self.d, "src"))
-        open(os.path.join(self.d, "src", "app.py"), "w").close()
-        self.app = t.App.__new__(t.App)
-        self.app.tree = t.Tree(self.d)
-        self.app.tree.expanded.add("src")
-        self.app.finder, self.app.drop, self.app.ask = None, None, None
-        self.app.rows, self.app.sel, self.app.top = [], 0, 0
-        self.app.keys = t.keys.KeyMap("tree", os.path.join(self.d, "keys.conf"))  # none: the defaults
-        self.app.rebuild()
-        self.copied, self.written = [], []
-        self.saved = t.clipboard.clipboard_set, t.sys.stdout
-        t.clipboard.clipboard_set = self.copied.append
-        t.sys.stdout = self
-
-    def tearDown(self):
-        t.clipboard.clipboard_set, t.sys.stdout = self.saved
-        shutil.rmtree(self.d, ignore_errors=True)
-
-    def write(self, s):
-        self.written.append(s)
-
-    def flush(self):
-        pass
-
-    def select(self, rel):
-        self.app.sel = [r.rel for r in self.app.rows].index(rel)
-
-    def test_y_copies_the_file(self):
-        self.select("src/app.py")
-        self.app.handle(ord("y"))
-        path = os.path.join(self.d, "src", "app.py")
-        self.assertEqual(self.copied, [path])
-        self.assertIn(t.clipboard.osc52(path), self.written)
-        self.assertEqual(self.app.msg, "Copied " + path)
-
-    def test_y_copies_the_folder(self):
-        self.select("src")
-        self.app.handle(ord("y"))
-        self.assertEqual(self.copied, [os.path.join(self.d, "src")])
-# ---------------------------------------------------------------- dragging a path out
+    def test_y_copies_the_selections_absolute_path(self):
+        d = os.path.realpath(tempfile.mkdtemp(prefix="frex-test-"))  # as the tree sees it
+        self.addCleanup(shutil.rmtree, d, True)
+        os.mkdir(os.path.join(d, "src"))
+        open(os.path.join(d, "src", "app.py"), "w").close()
+        app = t.App.__new__(t.App)
+        app.tree, app.finder, app.drop, app.ask, app.rows, app.sel, app.top = t.Tree(d), None, None, None, [], 0, 0
+        app.keys = t.keys.KeyMap("tree", os.path.join(d, "keys.conf"))  # none: the defaults
+        app.tree.expanded.add("src")
+        app.rebuild()
+        for rel in ("src/app.py", "src"):
+            app.sel, path = [r.rel for r in app.rows].index(rel), os.path.join(d, rel)
+            with mock.patch.object(t.clipboard, "clipboard_set") as copied, mock.patch.object(t.sys, "stdout") as out:
+                app.handle(ord("y"))
+            copied.assert_called_once_with(path)
+            out.write.assert_any_call(t.clipboard.osc52(path))
+            self.assertEqual(app.msg, "Copied " + path)
 
 d = t.drag
 SIDE = {"T": (0, 0, .25, 1), "A": (.25, 0, .75, 1)}
-SIDE_VIEW = {"session_id": "s", "windows": [{"layers": [{"layout": {
-    "rect": [0, 0, 1, 1], "split": {"direction": "horizontal", "ratio": .25,
-                                    "before": {"rect": [0, 0, .25, 1], "block_id": "T"},
-                                    "after": {"rect": [.25, 0, .75, 1], "block_id": "A"}}}}]}]}
 GRID = {"T": (0, 0, .25, 1), "M1": (.25, 0, .4, .5), "M2": (.25, .5, .4, .5), "R": (.65, 0, .35, 1)}
 STACK = {"P": (0, 0, 1, .333), "S": (0, .333, 1, .333), "F": (0, .667, 1, .334)}
 RIGHT = {"A": (0, 0, .7, 1), "T": (.7, 0, .3, 1)}
 UNDER = {"A": (0, 0, 1, .5), "T": (0, .5, 1, .5)}
+PASTED = ["Pasted a.py into the next pane"]
 
 
 def view_of(rects):
     """A session.view reply holding these panes, nested the way Rex nests splits."""
-    leaves = [{"rect": list(r), "block_id": b} for b, r in rects.items()]
-    node = leaves[0]
-    for leaf in leaves[1:]:
-        node = {"rect": [0, 0, 1, 1], "split": {"before": node, "after": leaf}}
+    node, *rest = [{"rect": list(r), "block_id": b} for b, r in rects.items()]
+    for leaf in rest:
+        node = {"split": {"before": node, "after": leaf}}
     return {"session_id": "s", "windows": [{"layers": [{"layout": node}]}]}
 
 
@@ -636,320 +599,146 @@ def throwaway_state(test):
 
 
 class DropTarget(unittest.TestCase):
-    def test_layout_rects_flattens_the_split_tree(self):
-        self.assertEqual(d.layout_rects(SIDE_VIEW, "T"), SIDE)
-        self.assertIsNone(d.layout_rects(SIDE_VIEW, "nope"))
-
-    def test_every_side(self):
-        self.assertEqual(d.drop_target(SIDE, "T", (19, 12), (20, 24), "right"), "A")
-        self.assertEqual(d.drop_target(RIGHT, "T", (0, 10), (24, 24), "left"), "A")
-        self.assertEqual(d.drop_target(STACK, "P", (30, 7), (80, 8), "bottom"), "S")   # F doesn't touch P
-        self.assertEqual(d.drop_target(UNDER, "T", (30, 0), (80, 12), "top"), "A")
-
-    def test_along_the_edge_picks_the_pane(self):
-        self.assertEqual(d.drop_target(GRID, "T", (19, 3), (20, 24), "right"), "M1")
-        self.assertEqual(d.drop_target(GRID, "T", (19, 20), (20, 24), "right"), "M2")
-
-    def test_nothing_there(self):
-        self.assertIsNone(d.drop_target(SIDE, "T", (0, 10), (20, 24), "left"))   # the window's edge
-        self.assertIsNone(d.drop_target(SIDE, "T", (19, 10), (20, 24), None))
+    def test_layout_and_every_side(self):
+        self.assertEqual((d.layout_rects(view_of(GRID), "M1"), d.layout_rects(view_of(GRID), "nope")), (GRID, None))
+        for rects, me, cell, size, side, want in (
+                (SIDE, "T", (19, 12), (20, 24), "right", "A"), (RIGHT, "T", (0, 10), (24, 24), "left", "A"),
+                (STACK, "P", (30, 7), (80, 8), "bottom", "S"), (UNDER, "T", (30, 0), (80, 12), "top", "A"),
+                (GRID, "T", (19, 3), (20, 24), "right", "M1"), (GRID, "T", (19, 20), (20, 24), "right", "M2"),
+                (SIDE, "T", (0, 10), (20, 24), "left", None), (SIDE, "T", (19, 10), (20, 24), None, None)):
+            self.assertEqual(d.drop_target(rects, me, cell, size, side), want, (me, cell, side))
 
 
 class FakeLink:
-    """Stands in for RexLink: records focus calls and pastes, runs drops at once."""
-
-    def __init__(self, rects, me="T", gate=None):
-        self.rex, self.me = "rex", me
-        self.rects, self.gate = rects, gate
-        self.focused, self.pastes, self.said, self.jobs = [], [], [], []
-        self.paste_ok, self.hold = True, False
-
+    """Stands in for RexLink: records focus calls and pastes; drops wait for run_jobs."""
+    def __init__(self, rects=SIDE, me="T", rex="rex", paste_ok=True, late=False):
+        self.rects, self.me, self.rex, self.paste_ok, self.layout_in = rects, me, rex, paste_ok, threading.Event()
+        self.focused, self.pastes, self.jobs = [], [], []
+        self.focus, self.focus_now, self.drop = self.focused.append, self.focused.append, self.jobs.append
+        if not late:
+            self.layout_in.set()
     def view(self):
-        if self.gate:
-            self.gate.wait(2)
+        self.layout_in.wait(2)
         return view_of(self.rects) if self.rects else None
-
-    def focus(self, block):
-        self.focused.append(block)
-
-    focus_now = focus
-
     def paste(self, block, text):
         self.pastes.append((block, text))
         return self.paste_ok
-
-    def drop(self, job):
-        self.jobs.append(job)
-        if not self.hold:
-            self.run_jobs()
-
     def run_jobs(self):
-        while self.jobs:
-            self.said.append(self.jobs.pop(0)())
+        self.layout_in.set()   # a late layout is in by now
+        return [job() for job in self.jobs]
 
 
 class DragStates(unittest.TestCase):
-    def start(self, rects=SIDE, me="T", gate=None):
-        self.link = FakeLink(rects, me, gate)
-        self.g = d.Drag(self.link)
-        return self.g, self.link
-
-    def press(self, path, cell, size, wait=True):
-        self.g.press(path, cell, size)
-        if wait:
-            self.assertTrue(self.g.ready.wait(2))
-
-    def test_a_click_or_a_wiggle_inside_is_not_a_drag(self):
-        g, link = self.start()
-        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((10, 9))
-        g.release((10, 9))
-        self.assertEqual((link.pastes, link.focused, link.said), ([], [], []))
-        self.assertIsNone(g.path)
-
-    def test_drag_out_focuses_and_pastes(self):
-        g, link = self.start()
-        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9))
-        self.assertEqual(link.focused, ["A"])
-        g.release((19, 9))
-        self.assertEqual(link.pastes, [("A", "/p/a.py ")])
-        self.assertEqual(link.said, ["Pasted a.py into the next pane"])
-        self.assertEqual(link.focused[-1], "A")
-
-    def test_back_inside_then_release_does_nothing(self):   # Review Focus 1
-        g, link = self.start()
-        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.motion((10, 9))
-        self.assertEqual(link.focused, ["A", "T"])
-        g.release((10, 9))
-        self.assertEqual((link.pastes, link.said, link.focused), ([], [], ["A", "T"]))
-
-    def test_corner_goes_to_the_side_reached_last(self):   # from M1: down into M2, then right into R
-        g, link = self.start(GRID, me="M1")
-        self.press("/p/a.py", (5, 5), (40, 12)); g.motion((20, 11))
-        self.assertEqual(link.focused, ["M2"])
-        g.motion((39, 11))
-        self.assertEqual(link.focused, ["M2", "R"])
-        g.release((39, 11))
-        self.assertEqual(link.pastes, [("R", "/p/a.py ")])
-
-    def test_a_corner_reached_in_one_move_takes_the_first_side(self):   # right before bottom
-        g, link = self.start({"T": (0, 0, .25, .5), "B": (0, .5, .25, .5), "A": (.25, 0, .75, 1)})
-        self.press("/p/a.py", (3, 5), (20, 12)); g.motion((19, 11))
-        self.assertEqual(link.focused, ["A"])
-
-    def test_a_dead_end_side_keeps_the_target(self):   # right into A, then down to the window's bottom row
-        g, link = self.start()
-        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.motion((19, 23))
-        self.assertEqual(link.focused, ["A"])
-        g.release((19, 23))
-        self.assertEqual(link.pastes, [("A", "/p/a.py ")])
-
-    def test_a_click_at_the_trees_own_edge_stays_a_click(self):   # Review Focus 4: tree on the right
-        for press, moves in (((0, 5), [(1, 5), (0, 5)]), ((1, 5), [(0, 5)])):
-            g, link = self.start(RIGHT)
-            self.press("/p/dir", press, (24, 24))
-            for m in moves:
-                g.motion(m)
-            g.release(moves[-1])
-            self.assertEqual((link.pastes, link.focused), ([], []))
-
-    def test_a_press_near_the_edge_still_drags_once_it_moves(self):
-        g, link = self.start()
-        self.press("/p/a.py", (18, 9), (20, 24)); g.motion((19, 12))
-        self.assertEqual(link.focused, ["A"])
-
-    def test_layout_late_still_focuses_and_pastes(self):   # Review Focus 2
-        gate = threading.Event()
-        g, link = self.start(gate=gate)
-        link.hold = True
-        self.press("/p/a.py", (3, 9), (20, 24), wait=False); g.motion((19, 9))
-        self.assertEqual(link.focused, [])
-        g.release((19, 9))
-        gate.set(); link.run_jobs()
-        self.assertEqual(link.pastes, [("A", "/p/a.py ")])
-        self.assertEqual(link.focused[-1], "A")
-
-    def test_no_layout_at_all(self):   # Review Focus 5
-        g, link = self.start(rects=None)
-        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.release((19, 9))
-        self.assertEqual((link.said, link.pastes), (["Couldn't read the layout"], []))
-
-    def test_path_is_shell_quoted(self):   # Review Focus 3
-        g, link = self.start()
-        self.press("/p/my file's $x.py", (3, 9), (20, 24)); g.motion((19, 9)); g.release((19, 9))
-        self.assertEqual(link.pastes, [("A", shlex.quote("/p/my file's $x.py") + " ")])
-
-    def test_failed_paste_says_so(self):   # Review Focus 5
-        g, link = self.start()
-        link.paste_ok = False
-        self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.release((19, 9))
-        self.assertEqual(link.said, ["Couldn't paste into the next pane"])
-        self.assertEqual(link.focused[-1], "T")
-
-    def test_without_rex_nothing_starts(self):   # Review Focus 5
-        g, link = self.start()
-        link.rex = None
-        g.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9))
-        self.assertIsNone(g.path)
-        g.release((19, 9))
-        self.assertEqual(link.focused, [])
+    def test_press_move_release(self):
+        corner = {"T": (0, 0, .25, .5), "B": (0, .5, .25, .5), "A": (.25, 0, .75, 1)}
+        edge = {"rects": RIGHT, "path": "/p/dir", "size": (24, 24)}
+        a = [("A", "/p/a.py ")]
+        for kw, moves, aimed, pastes, said, focused in (   # aimed: focus calls before the release
+                ({}, [(10, 9)], [], [], [], []),   # a click or a wiggle inside
+                ({}, [(19, 9)], ["A"], a, PASTED, ["A", "A"]),
+                ({}, [(19, 9), (10, 9)], ["A", "T"], [], [], ["A", "T"]),   # back inside, then release
+                ({"rects": GRID, "me": "M1", "start": (5, 5), "size": (40, 12)}, [(20, 11), (39, 11)],   # corner
+                 ["M2", "R"], [("R", "/p/a.py ")], PASTED, ["M2", "R", "R"]),
+                ({"rects": corner, "start": (3, 5), "size": (20, 12)}, [(19, 11)], ["A"], a, PASTED, ["A", "A"]),
+                ({}, [(19, 9), (19, 23)], ["A"], a, PASTED, ["A", "A"]),   # a dead-end side keeps the target
+                (dict(edge, start=(0, 5)), [(1, 5), (0, 5)], [], [], [], []),   # a click at the tree's own edge
+                (dict(edge, start=(1, 5)), [(0, 5)], [], [], [], []),
+                ({"start": (18, 9)}, [(19, 12)], ["A"], a, PASTED, ["A", "A"]),   # a press near the edge
+                ({"late": True}, [(19, 9)], [], a, PASTED, ["A"]),   # the layout comes in after the release
+                ({"rects": None}, [(19, 9)], [], [], ["Couldn't read the layout"], []),
+                ({"path": "/p/my file's $x.py"}, [(19, 9)], ["A"], [("A", "'/p/my file'\"'\"'s $x.py' ")],
+                 ["Pasted my file's $x.py into the next pane"], ["A", "A"]),
+                ({"paste_ok": False}, [(19, 9)], ["A"], a, ["Couldn't paste into the next pane"], ["A", "A", "T"]),
+                ({"rex": None}, [(19, 9)], [], [], [], [])):
+            with self.subTest(kw=kw, moves=moves):
+                press = kw.pop("path", "/p/a.py"), kw.pop("start", (3, 9)), kw.pop("size", (20, 24))
+                g = d.Drag(FakeLink(**kw))
+                g.press(*press)
+                if g.link.rex and g.link.layout_in.is_set():
+                    self.assertTrue(g.ready.wait(2))
+                for cell in moves:
+                    g.motion(cell)
+                self.assertEqual((g.link.focused, g.path is None), (aimed, g.link.rex is None))
+                g.release(moves[-1])
+                self.assertEqual((g.link.run_jobs(), g.link.pastes, g.link.focused, g.path), (said, pastes, focused, None))
 
 
 class RexLinkCalls(unittest.TestCase):
     def setUp(self):
-        self.calls = []
-        self.answer = lambda args: subprocess.CompletedProcess(args, 0, '{"session_id": "s", "windows": []}', "")
-
-        def run(args, **kw):
-            self.calls.append((args, kw))
-            return self.answer(args)
-        self.addCleanup(setattr, t.drag.subprocess, "run", t.drag.subprocess.run)
-        t.drag.subprocess.run = run
-
-    def test_view_parses_and_survives_failure(self):
-        link = d.RexLink("rex", "block:me")
-        self.assertEqual(link.view()["session_id"], "s")
-        self.assertEqual(self.calls[-1][0], ["rex", "api", "call", "-s", "block:me", "session.view", "{}"])
-        self.answer = lambda args: subprocess.CompletedProcess(args, 1, "", "no")
-        self.assertIsNone(link.view())
-
-        def boom(args):
-            raise subprocess.TimeoutExpired(args, 3)
-        self.answer = boom
-        self.assertIsNone(link.view())
-        self.assertTrue(all(kw.get("timeout") == 3 for _, kw in self.calls))
-
-    def test_paste_sends_a_paste_event(self):
-        link = d.RexLink("rex", "block:me")
-        self.assertTrue(link.paste("block:t", "/a/b.py "))
-        args = self.calls[-1][0]
+        patch = mock.patch.object(d.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"session_id": "s"}', ""))
+        self.run, self.link = patch.start(), d.RexLink("rex", "block:me")
+        self.addCleanup(patch.stop)
+    def test_view_and_paste(self):
+        self.assertEqual(self.link.view(), {"session_id": "s"})
+        self.assertEqual(self.run.call_args.args[0], ["rex", "api", "call", "-s", "block:me", "session.view", "{}"])
+        self.assertTrue(self.link.paste("block:t", "/a/b.py "))
+        args = self.run.call_args.args[0]
         self.assertEqual(args[:6], ["rex", "api", "call", "-s", "block:me", "block.event"])
-        sent = json.loads(args[-1])
-        self.assertEqual(sent["event"], {"type": "paste", "payload": {"text": "/a/b.py "}})
-        self.assertEqual(sent["block_id"], "block:t")
-
-    def test_failed_paste_is_false(self):   # Review Focus 5
-        link = d.RexLink("rex", "block:me")
-        self.answer = lambda args: subprocess.CompletedProcess(args, 1, "", "gone")
-        self.assertFalse(link.paste("block:t", "x "))
-
-        def boom(args):
-            raise OSError("no rex")
-        self.answer = boom
-        self.assertFalse(link.paste("block:t", "x "))
-        self.assertFalse(link.focus_now("block:t"))
-
+        self.assertEqual(json.loads(args[-1]), {"block_id": "block:t", "event": {"type": "paste", "payload": {"text": "/a/b.py "}}})
+    def test_failures_are_none_or_false(self):
+        self.run.return_value = subprocess.CompletedProcess([], 1, "", "gone")
+        self.assertEqual((self.link.view(), self.link.paste("block:t", "x ")), (None, False))
+        for error in (subprocess.TimeoutExpired("rex", 3), OSError("no rex")):
+            self.run.side_effect = error
+            self.assertEqual((self.link.view(), self.link.paste("block:t", "x "), self.link.focus_now("b")),
+                             (None, False, False))
+        self.assertTrue(all(call.kwargs["timeout"] == 3 for call in self.run.call_args_list))
     def test_worker_never_overlaps_newest_focus_wins_and_drops_survive(self):
-        spans = []
-
-        def slow(args):
+        def slow(args, **_):
             start = time.monotonic()
             time.sleep(.05)
             spans.append((start, time.monotonic(), args[-1]))
             return subprocess.CompletedProcess(args, 0, "", "")
-        self.answer = slow
-        link = d.RexLink("rex", "block:me")
+        self.run.side_effect, spans, state = slow, [], throwaway_state(self)
         for b in "ABC":
-            link.focus(b)
-        link.drop(lambda: "done")
-        self.assertEqual(link.messages.get(timeout=2), "done")
+            self.link.focus(b)
+        self.link.drop(lambda: 1 / 0)
+        self.link.drop(lambda: "done")
+        self.assertEqual(self.link.messages.get(timeout=2), "done")
         done = [b for _, _, b in spans]
-        self.assertEqual(done[-1], "C")
-        self.assertNotIn("B", done)
+        self.assertEqual((done[-1], "B" in done), ("C", False))   # B was superseded before it ran
         self.assertTrue(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])))
-
-    def test_a_failing_job_does_not_stop_the_worker(self):
-        state = throwaway_state(self)
-        link = d.RexLink("rex", "block:me")
-        link.drop(lambda: 1 / 0)
-        link.drop(lambda: "still here")
-        self.assertEqual(link.messages.get(timeout=2), "still here")
         with open(os.path.join(state, "frex", "errors.log")) as f:
             self.assertIn("ZeroDivisionError", f.read())
 
 
-class FakeDrag:
-    """Records what the tree tells the drag."""
-
-    def __init__(self):
-        self.calls, self.path, self.fail = [], None, None
-        self.link = types.SimpleNamespace(messages=queue.Queue())
-
-    def press(self, path, cell, size):
-        self.calls.append(("press", path, cell, size))
-        self.path = path
-
-    def motion(self, cell):
-        self.calls.append(("motion", cell))
-
-    def release(self, cell):
-        self.calls.append(("release", cell))
-        self.path = None
-        if self.fail:
-            raise self.fail
-
-
 class DragFromTree(unittest.TestCase):
-    def setUp(self):
-        app = self.app = t.App.__new__(t.App)
-        app.scr = Screen(24, 40)
+    def tree(self, *clicks, fail=None, **attrs):
+        """A tree app with a mock drag, given these (x, y, bstate) mouse events."""
+        app = t.App.__new__(t.App)
+        app.scr, app.top, app.sel, app.drag = Screen(24, 40), 0, 0, mock.Mock(spec=d.Drag, path=None)
+        app.drag.link = types.SimpleNamespace(messages=queue.Queue())
+        app.drag.press.side_effect = lambda path, *_: setattr(app.drag, "path", path)
+        app.drag.release.side_effect = fail or (lambda _: setattr(app.drag, "path", None))
         app.rows = [t.Row("/p/src", "src", 0, True), t.Row("/p/src/a.py", "src/a.py", 1, False)]
-        app.top = app.sel = 0
-        app.last_click, app.drop, app.preview, app.msg = (None, 0), None, False, ""
-        app.drag = FakeDrag()
-        app.opened, app.toggled = [], []
+        app.last_click, app.drop, app.preview, app.msg, app.opened, app.toggled = (None, 0), None, False, "", [], []
         app.activate = lambda row: app.opened.append(row.path)
-
         def toggle(row):   # like the real one: rebuilding replaces the rows
             app.toggled.append(row.path)
             app.rows = [t.Row("/p/other", "other", 0, False)] + app.rows
         app.toggle = toggle
-        self.addCleanup(setattr, t.curses, "getmouse", t.curses.getmouse)
-
-    def mouse(self, x, y, bstate):
-        t.curses.getmouse = lambda: (0, x, y, 0, bstate)
-        self.app.mouse()
-
-    def test_press_motion_release_go_to_the_drag(self):
-        self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
-        self.mouse(39, 2, t.curses.REPORT_MOUSE_POSITION)
-        self.mouse(39, 2, t.curses.BUTTON1_RELEASED)
-        self.assertEqual(self.app.drag.calls, [("press", "/p/src/a.py", (10, 2), (40, 24)),
-                                               ("motion", (39, 2)), ("release", (39, 2))])
-        self.assertEqual(self.app.sel, 1)                      # the press still selects the row
-        self.assertEqual(self.app.msg, "")                     # nothing to say about a drop
-
-    def test_click_still_opens_on_double_click(self):
-        for _ in range(2):
-            self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
-            self.mouse(10, 2, t.curses.BUTTON1_RELEASED)
-        self.assertEqual(self.app.opened, ["/p/src/a.py"])
-
-    def test_arrow_click_toggles_and_drags_the_row_it_was(self):
-        self.mouse(0, 1, t.curses.BUTTON1_PRESSED)
-        self.assertEqual(self.app.toggled, ["/p/src"])
-        self.assertEqual(self.app.drag.calls[0][1], "/p/src")   # not the row toggle moved there
-
-    def test_no_drag_while_a_finder_drop_waits(self):
-        self.app.drop = {"paths": ["/x"], "aimed": True}
-        self.app.copy_drop = lambda: None
-        self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
-        self.assertEqual(self.app.drag.calls, [])
-
-    def test_motion_without_a_drag_does_nothing(self):
-        self.mouse(10, 2, t.curses.REPORT_MOUSE_POSITION)
-        self.assertEqual(self.app.drag.calls, [])
-
-    def test_messages_from_the_worker_are_shown(self):
-        self.app.drag.link.messages.put("Pasted a.py into the next pane")
-        self.app.show_drag_messages()
-        self.assertEqual(self.app.msg, "Pasted a.py into the next pane")
-
-    def test_failed_drag_call_never_raises(self):   # Review Focus 5
+        vars(app).update(attrs)
+        for x, y, bstate in clicks:
+            with mock.patch.object(t.curses, "getmouse", return_value=(0, x, y, 0, bstate)):
+                app.mouse()
+        return app
+    def test_the_mouse_drives_the_drag(self):
+        press, move, release = t.curses.BUTTON1_PRESSED, t.curses.REPORT_MOUSE_POSITION, t.curses.BUTTON1_RELEASED
+        app = self.tree((10, 2, move), (10, 2, press), (39, 2, move), (39, 2, release))   # a move before any press: no drag
+        self.assertEqual(app.drag.mock_calls, [mock.call.press("/p/src/a.py", (10, 2), (40, 24)),
+                                               mock.call.motion((39, 2)), mock.call.release((39, 2))])
+        self.assertEqual((app.sel, app.msg), (1, ""))   # the press still selects; a drop says nothing
+        self.assertEqual(self.tree(*[(10, 2, press), (10, 2, release)] * 2).opened, ["/p/src/a.py"])   # double-click
+        app = self.tree((0, 1, press))   # the arrow: drags the row it toggled, not the one moved there
+        self.assertEqual((app.toggled, app.drag.press.call_args.args[0]), (["/p/src"], "/p/src"))
+        app = self.tree((10, 2, press), drop={"paths": ["/x"], "aimed": True}, copy_drop=lambda: None)
+        self.assertEqual(app.drag.mock_calls, [])   # no drag while a Finder drop waits
         throwaway_state(self)
-        self.app.drag.fail = RuntimeError("rex went away")
-        self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
-        self.mouse(39, 2, t.curses.BUTTON1_RELEASED)
-        self.assertEqual(self.app.msg, "Drag failed")
+        self.assertEqual(self.tree((10, 2, press), (39, 2, release), fail=RuntimeError("gone")).msg, "Drag failed")
+        app = self.tree()
+        app.drag.link.messages.put("Pasted a.py into the next pane")   # the worker's word
+        app.show_drag_messages()
+        self.assertEqual(app.msg, "Pasted a.py into the next pane")
 
 
 if __name__ == "__main__":
