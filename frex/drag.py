@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import traceback
+from functools import partial
 from typing import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -120,25 +121,32 @@ class Drag:
         rects = self.got.get("rects")
         return drop_target(rects, self.link.me, cell, self.size, side) if rects else None
 
+    def open_side(self, side: str, cell: tuple) -> bool:
+        """A pane lies past `side`, or the layout isn't in yet to say there's none."""
+        return self.got.get("rects") is None or self.target(side, cell) is not None
+
     def motion(self, cell: tuple):
         """The pointer moved (clamped to the tree's pane) with the button held."""
         if self.path is None:
             return
-        self.cell = cell
         x, y = cell
         if self.near and (abs(x - self.start[0]) > 1 or abs(y - self.start[1]) > 1):
             self.near = set()
         now = edges(cell, self.size) - self.near
-        known = self.got.get("rects") is not None
         for side in SIDES:
             # A newly reached side becomes the last one, unless nothing is past it.
-            if side in now - self.seen and (not known or self.target(side, cell)):
+            if side in now - self.seen and self.open_side(side, cell):
                 self.side = side
         if self.side not in now:
-            self.side = next((s for s in SIDES if s in now and (not known or self.target(s, cell))), None)
+            self.side = next((s for s in SIDES if s in now and self.open_side(s, cell)), None)
         self.seen = now
         self.left = self.left or self.side is not None
-        want = self.target(self.side, cell) if self.side else (self.link.me if self.left else None)
+        if self.side:
+            want = self.target(self.side, cell)
+        elif self.left:
+            want = self.link.me  # back inside after being out: focus returns to the tree
+        else:
+            want = None
         if want and want != self.focused:
             self.focused = want
             self.link.focus(want)
@@ -153,8 +161,7 @@ class Drag:
             return None
         if self.side is None:
             return "Drop cancelled"  # motion() already put focus back on the tree
-        job = (path, cell, self.size, self.side, self.got, self.ready)
-        self.link.drop(lambda: self.drop(*job))
+        self.link.drop(partial(self.drop, path, cell, self.size, self.side, self.got, self.ready))
         return None
 
     def drop(self, path: str, cell: tuple, size: tuple, side: str, got: dict, ready: threading.Event) -> str:

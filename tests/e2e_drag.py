@@ -43,8 +43,10 @@ def until(what: str, check: "callable", wait: float = 8) -> "object":
 
 
 class Rig:
-    def __init__(self, repo: str):
-        self.sid = None
+    def __init__(self):
+        self.sid = None  # set once the session exists, so close() knows what to remove
+
+    def open(self, repo: str):
         made = json.loads(rex("new", "frex-e2e", "--json", "--cwd", repo, "--shell", "none",
                               "--", sys.executable, TREE, repo))
         self.sid = made["session_id"]
@@ -89,10 +91,9 @@ def main() -> int:
     for name in ("app.py", "my file.txt"):
         open(os.path.join(repo, name), "w").close()
     subprocess.run(["git", "init", "-q", repo], check=True)
-    rig, failed = None, 0
+    rig, failed = Rig(), 0
     try:
-        rig = Rig.__new__(Rig)  # so close() runs even if setting up fails half way
-        rig.__init__(repo)
+        rig.open(repo)
         edge = rig.cols - 1
 
         def case(name: str, events: list, pasted: "str | None", said: str):
@@ -124,8 +125,7 @@ def main() -> int:
              None, "Drop cancelled")
         case("app.py", [(PRESS, edge, None), (RELEASE, edge, None)], None, "")
     finally:
-        if rig:
-            rig.close()
+        rig.close()
         shutil.rmtree(repo, ignore_errors=True)
     return 1 if failed else 0
 

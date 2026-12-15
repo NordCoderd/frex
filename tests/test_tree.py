@@ -5,12 +5,14 @@ Run from the checkout:  python3 -m unittest discover -s tests
 import importlib.util
 import json
 import os
+import queue
 import shlex
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -600,6 +602,15 @@ def view_of(rects):
     return {"session_id": "s", "windows": [{"layers": [{"layout": node}]}]}
 
 
+def throwaway_state(test):
+    """Point XDG_STATE_HOME at a temp dir for the test, so tracebacks land in a throwaway log."""
+    state = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, state)
+    test.addCleanup(os.environ.pop, "XDG_STATE_HOME", None)
+    os.environ["XDG_STATE_HOME"] = state
+    return state
+
+
 class DropTarget(unittest.TestCase):
     def test_layout_rects_flattens_the_split_tree(self):
         self.assertEqual(d.layout_rects(SIDE_VIEW, "T"), SIDE)
@@ -756,16 +767,14 @@ class DragStates(unittest.TestCase):
 
 class RexLinkCalls(unittest.TestCase):
     def setUp(self):
-        self.calls, self.real = [], t.drag.subprocess.run
+        self.calls = []
         self.answer = lambda args: subprocess.CompletedProcess(args, 0, '{"session_id": "s", "windows": []}', "")
 
         def run(args, **kw):
             self.calls.append((args, kw))
             return self.answer(args)
+        self.addCleanup(setattr, t.drag.subprocess, "run", t.drag.subprocess.run)
         t.drag.subprocess.run = run
-
-    def tearDown(self):
-        t.drag.subprocess.run = self.real
 
     def test_view_parses_and_survives_failure(self):
         link = d.RexLink("rex", "block:me")
@@ -820,10 +829,7 @@ class RexLinkCalls(unittest.TestCase):
         self.assertTrue(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])))
 
     def test_a_failing_job_does_not_stop_the_worker(self):
-        state = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, state)
-        self.addCleanup(os.environ.pop, "XDG_STATE_HOME", None)
-        os.environ["XDG_STATE_HOME"] = state   # the traceback goes to a throwaway log
+        state = throwaway_state(self)
         link = d.RexLink("rex", "block:me")
         link.drop(lambda: 1 / 0)
         link.drop(lambda: "still here")
@@ -837,7 +843,7 @@ class FakeDrag:
 
     def __init__(self):
         self.calls, self.path, self.answer = [], None, None
-        self.link = type("L", (), {"messages": __import__("queue").Queue()})()
+        self.link = types.SimpleNamespace(messages=queue.Queue())
 
     def press(self, path, cell, size):
         self.calls.append(("press", path, cell, size))
@@ -869,8 +875,7 @@ class DragFromTree(unittest.TestCase):
             app.toggled.append(row.path)
             app.rows = [t.Row("/p/other", "other", 0, False)] + app.rows
         app.toggle = toggle
-        self.real = t.curses.getmouse
-        self.addCleanup(setattr, t.curses, "getmouse", self.real)
+        self.addCleanup(setattr, t.curses, "getmouse", t.curses.getmouse)
 
     def mouse(self, x, y, bstate):
         t.curses.getmouse = lambda: (0, x, y, 0, bstate)
@@ -913,10 +918,7 @@ class DragFromTree(unittest.TestCase):
         self.assertEqual(self.app.msg, "Pasted a.py into the next pane")
 
     def test_failed_drag_call_never_raises(self):   # Review Focus 5
-        state = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, state)
-        self.addCleanup(os.environ.pop, "XDG_STATE_HOME", None)
-        os.environ["XDG_STATE_HOME"] = state
+        throwaway_state(self)
         self.app.drag.answer = RuntimeError("rex went away")
         self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
         self.mouse(39, 2, t.curses.BUTTON1_RELEASED)
