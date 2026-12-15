@@ -934,6 +934,7 @@ PALETTE = {
     DELETED: (245, curses.COLOR_WHITE),
 }
 DIM, HEAD, DIFF_ADD, DIFF_DEL, DIFF_HUNK = 20, 21, 22, 23, 24
+DRAGGED = 25  # the row you're holding while dragging it out: bold black on yellow
 
 LEGEND = [
     (ADDED, "added"), (MODIFIED, "modified"), (UNVERSIONED, "unversioned"),
@@ -1064,6 +1065,8 @@ class App:
             curses.init_pair(n, c256 if rich else c8, -1)
             self.attr[n] = curses.color_pair(n)
         self.attr[DIM] |= curses.A_DIM if not rich else 0
+        curses.init_pair(DRAGGED, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        self.attr[DRAGGED] = curses.color_pair(DRAGGED) | curses.A_BOLD
         self.attr[CONFLICT] |= curses.A_BOLD
         self.rich = rich
         self.icon_pairs = {}
@@ -1961,8 +1964,16 @@ class App:
         for y, row in enumerate(self.rows[self.top:self.top + hgt], start=1):
             kind, code = st.of(row.rel, row.is_dir)
             attr = self.attr.get(kind, 0) if kind is not None else 0
-            if self.top + y - 1 == self.sel:
+            # A bar: the row's colours fill it edge to edge, and everything on it
+            # (icon, line counts) takes them, not its own.
+            bar = True
+            if self.drag.path == row.path:
+                attr = self.attr.get(DRAGGED, curses.A_REVERSE)  # held for dragging out
+            elif self.top + y - 1 == self.sel:
                 attr |= curses.A_REVERSE
+            else:
+                bar = False
+            if bar:
                 # Fill with the row's own colours, so the bar is one colour from
                 # edge to edge, not the name's colour on a default-coloured bar.
                 self.put(y, 0, " " * width, attr, width)
@@ -1977,9 +1988,9 @@ class App:
             if glyph:
                 # Selected: the icon takes the row's colours. Reversing its own
                 # colour would paint a block of it behind the glyph.
-                icon_attr = attr if attr & curses.A_REVERSE else (gattr or attr)
+                icon_attr = attr if bar else (gattr or attr)
                 self.put(y, len(lead), glyph, icon_attr, width - 3 - len(lead))
-                if not attr & curses.A_REVERSE:
+                if not bar:
                     self.exact_icon(y, len(lead), glyph, width - 3)
             x = len(lead) + len(glyph)
             # A long name stops a column short of the git code and ends in …,
@@ -1995,17 +2006,16 @@ class App:
                 text = (plus + " " + minus).strip()
                 sx = width - 4 - len(text)
                 if sx > x + len(name):  # only beside the name, never over it
-                    selected = attr & curses.A_REVERSE
-                    self.put(y, sx, plus, attr if selected else self.attr.get(DIFF_ADD, 0), len(plus))
+                    self.put(y, sx, plus, attr if bar else self.attr.get(DIFF_ADD, 0), len(plus))
                     if minus:
                         self.put(y, sx + len(text) - len(minus), minus,
-                                 attr if selected else self.attr.get(DIFF_DEL, 0), len(minus))
+                                 attr if bar else self.attr.get(DIFF_DEL, 0), len(minus))
             elif not row.is_dir and not row.deleted:
                 # Binary files have no line counts; their size goes there instead.
                 size = self.sizes.of(row.path)
                 sx = width - 4 - len(size) if size else 0
                 if size and sx > x + len(name):
-                    self.put(y, sx, size, attr if attr & curses.A_REVERSE else self.attr.get(DIM, 0), len(size))
+                    self.put(y, sx, size, attr if bar else self.attr.get(DIM, 0), len(size))
             if code:
                 self.put(y, width - 3, code, attr, 3)
 

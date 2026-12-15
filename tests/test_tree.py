@@ -357,12 +357,35 @@ class NarrowRows(unittest.TestCase):
             app.finder, app.rows, app.sel, app.top, app.attr = None, [], 0, 0, {}
             app.show_icons, app.line_counts, app.overlay, app.help = False, True, [], False
             app.sizes = t.BinarySizes()
+            app.drag = types.SimpleNamespace(path=None)
             app.rebuild()
             app.draw_tree(30)
             self.assertEqual(app.scr.text(1), "   short.py                ??")
             self.assertEqual(app.scr.text(2), "   WorkspaceRepositoryImp… ??")
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_row_being_dragged_is_painted(self):
+        d = os.path.realpath(tempfile.mkdtemp(prefix="frex-test-"))  # as the tree sees it
+        self.addCleanup(shutil.rmtree, d, True)
+        for name in ("a.py", "b.py"):
+            open(os.path.join(d, name), "w").close()
+        app = t.App.__new__(t.App)
+        app.scr, app.tree = Screen(6, 30), t.Tree(d)
+        app.tree.status = t.Status()
+        app.finder, app.rows, app.sel, app.top = None, [], 0, 0
+        app.attr = {t.DRAGGED: 1 << 20}
+        app.show_icons, app.line_counts, app.overlay, app.help = False, True, [], False
+        app.sizes = t.BinarySizes()
+        app.rebuild()
+        app.drag = types.SimpleNamespace(path=os.path.join(d, "b.py"))   # held, not selected
+        drawn = []
+        app.put = lambda y, x, text, attr=0, width=None: drawn.append((y, text, attr))
+        app.draw_tree(30)
+        held = [(text, attr) for y, text, attr in drawn if y == 2]
+        self.assertIn((" " * 30, 1 << 20), held)                       # the whole row is filled
+        self.assertIn(("b.py", 1 << 20), held)
+        self.assertFalse(any(attr & 1 << 20 for y, _, attr in drawn if y == 1))
 
 
 @unittest.skipIf(shutil.which("git") is None, "needs git")
@@ -382,6 +405,7 @@ class BinarySize(unittest.TestCase):
             app.finder, app.rows, app.sel, app.top, app.attr = None, [], 0, 0, {}
             app.show_icons, app.line_counts, app.overlay, app.help = False, False, [], False
             app.sizes = t.BinarySizes()
+            app.drag = types.SimpleNamespace(path=None)
             app.rebuild()
             app.draw_tree(40)
             rows = {app.scr.text(y).split()[0]: app.scr.text(y) for y in range(1, 4)}
