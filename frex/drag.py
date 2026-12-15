@@ -133,10 +133,9 @@ class Drag:
         if self.near and (abs(x - self.start[0]) > 1 or abs(y - self.start[1]) > 1):
             self.near = set()
         now = edges(cell, self.size) - self.near
-        for side in SIDES:
-            # A newly reached side becomes the last one, unless nothing is past it.
-            if side in now - self.seen and self.open_side(side, cell):
-                self.side = side
+        # A newly reached side becomes the last one, unless nothing is past it.
+        # Two at once (a corner in one move) go by SIDES order, as everywhere else.
+        self.side = next((s for s in SIDES if s in now - self.seen and self.open_side(s, cell)), self.side)
         if self.side not in now:
             self.side = next((s for s in SIDES if s in now and self.open_side(s, cell)), None)
         self.seen = now

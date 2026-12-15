@@ -707,6 +707,11 @@ class DragStates(unittest.TestCase):
         g.release((39, 11))
         self.assertEqual(link.pastes, [("R", "/p/a.py ")])
 
+    def test_a_corner_reached_in_one_move_takes_the_first_side(self):   # right before bottom
+        g, link = self.start({"T": (0, 0, .25, .5), "B": (0, .5, .25, .5), "A": (.25, 0, .75, 1)})
+        self.press("/p/a.py", (3, 5), (20, 12)); g.motion((19, 11))
+        self.assertEqual(link.focused, ["A"])
+
     def test_a_dead_end_side_keeps_the_target(self):   # right into A, then down to the window's bottom row
         g, link = self.start()
         self.press("/p/a.py", (3, 9), (20, 24)); g.motion((19, 9)); g.motion((19, 23))
