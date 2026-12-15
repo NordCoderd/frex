@@ -114,6 +114,7 @@ Files and folders get type icons, coloured by language, as in IntelliJ, and so d
 | Key | Action |
 | --- | --- |
 | `j`/`k`, arrows, mouse | move, click again to open |
+| drag a row out | paste its path into the pane past that edge (below) |
 | `→`/`←` (`l`/`h`) | expand a folder or move down / collapse a folder or move up. Hold `→` to open the whole tree, hold `←` to fold it back, like IntelliJ |
 | `/` | Go to File (below) |
 | `Enter` | open the file in the viewer and focus it |
@@ -145,6 +146,10 @@ On `main` itself the view shows just your uncommitted work. With no shared histo
 ### Dropping files from Finder
 
 Drag files or folders from Finder onto the tree to copy them into the project. A terminal is told what was dropped, not where, so frex asks: the bottom line says `Copy logo.png to src/assets/`. The folder is the one under the pointer when you first move the mouse after letting go (within two seconds), else the selected one (or the selected file's). Pick another one by clicking it or moving with the usual keys, or press `/` to find a folder by name. `Enter`, or a double-click, copies; `Esc` cancels. Files are always copied, never moved. If a name is already taken, frex asks: `y` replace, `n` skip, `a` replace all, `Esc` stop. The copies show up as untracked, so git tells you what came in.
+
+### Dragging a path to the next pane
+
+Press a row and drag it out across the tree's edge, onto the agent's pane, say. The pane on the other side gets Rex's focus frame while you drag. Let go, and the file's absolute path is pasted there, quoted if it needs to be, and not sent: you finish the line. Rex tells a pane only where the pointer is inside it, so the tree goes by the edge you crossed and how far along it: around a corner, the edge you reached last wins, and only panes that touch the tree can be reached. To cancel, come back into the tree and let go. `Esc` goes to the pane that has focus, not to the tree.
 
 ## Go to File
 
@@ -257,6 +262,12 @@ Every function in `frex/` declares its parameter types, and its return type if i
 
 ```sh
 ruff check        # or, without installing it: uvx ruff check
+```
+
+Dragging a path out is checked end to end in a real Rex by `tests/e2e_drag.py`, which starts a background session, types mouse reports into a tree there, and reads what lands in the shell next to it:
+
+```sh
+python3 tests/e2e_drag.py
 ```
 
 ## Limitations
