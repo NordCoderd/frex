@@ -21,7 +21,7 @@ import sys
 import threading
 import traceback
 from functools import partial
-from typing import Callable
+from typing import Callable, Iterable, NamedTuple, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import errlog  # noqa: E402  (next to this file)
@@ -29,59 +29,134 @@ import errlog  # noqa: E402  (next to this file)
 # The order sides are tried in when several are reached at once (a corner).
 SIDES = ("right", "left", "bottom", "top")
 # How far past an edge, as a fraction of the window, the point we look up lies.
+# Rects are floats, so a neighbour's edge may not equal ours exactly.
 NUDGE = 1e-4
+# A side this many cells from the press doesn't count until the pointer has
+# moved further than this from the press.
+NEAR = 1
 # How long a drop waits for the layout fetched at press.
 LAYOUT_WAIT = 1.0
 # No rex call may hold anything up for longer than this.
 TIMEOUT = 3
 
+Point = Tuple[float, float]
+
+
+class Rect(NamedTuple):
+    """A pane's place in the window, as fractions of the window."""
+
+    x: float
+    y: float
+    w: float
+    h: float
+
+    def contains(self, point: Point) -> bool:
+        px, py = point
+        return self.x <= px < self.x + self.w and self.y <= py < self.y + self.h
+
+    def cell_middle(self, cell: tuple, size: tuple) -> Point:
+        """The middle of `cell` (x, y) in a pane of `size` (cols, lines) drawn in this rect."""
+        (cx, cy), (cols, lines) = cell, size
+        return (self.x + _middle(cx, cols) * self.w,
+                self.y + _middle(cy, lines) * self.h)
+
+    def just_past(self, side: str, point: Point) -> Point:
+        """`point` moved to just outside this rect's `side`, keeping its place along that edge."""
+        px, py = point
+        if side == "right":
+            return (self.x + self.w + NUDGE, py)
+        if side == "left":
+            return (self.x - NUDGE, py)
+        if side == "bottom":
+            return (px, self.y + self.h + NUDGE)
+        return (px, self.y - NUDGE)
+
+
+def _middle(index: int, count: int) -> float:
+    """The middle of cell `index` of `count`, as a fraction of the whole."""
+    return (index + .5) / max(count, 1)
+
 
 def layout_rects(view: dict, me: str) -> "dict | None":
-    """{block_id: (x, y, w, h)} for the layer of a session.view reply holding `me`."""
+    """{block_id: Rect} for the layer of a session.view reply holding `me`."""
     for window in view.get("windows") or []:
         for layer in window.get("layers") or []:
-            rects = {}
-            todo = [layer.get("layout")]
-            while todo:
-                node = todo.pop()
-                if not isinstance(node, dict):
-                    continue
-                if node.get("block_id"):
-                    rects[node["block_id"]] = tuple(node.get("rect") or (0, 0, 0, 0))
-                split = node.get("split") or {}
-                todo += [split.get("before"), split.get("after")]
+            rects = _leaf_rects(layer.get("layout"))
             if me in rects:
                 return rects
     return None
 
 
-def edges(cell: tuple, size: tuple) -> set:
-    """The sides of a pane of `size` (cols, lines) that `cell` (x, y) lies on."""
+def _leaf_rects(layout: "dict | None") -> dict:
+    """Every pane in a split tree, flattened to {block_id: Rect}."""
+    rects = {}
+    todo = [layout]
+    while todo:
+        node = todo.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.get("block_id"):
+            rects[node["block_id"]] = Rect(*(node.get("rect") or (0, 0, 0, 0)))
+        split = node.get("split") or {}
+        todo += [split.get("before"), split.get("after")]
+    return rects
+
+
+def edges(cell: tuple, size: tuple, margin: int = 0) -> set:
+    """The sides of a pane of `size` (cols, lines) that `cell` (x, y) lies on, or within `margin` of."""
     (x, y), (cols, lines) = cell, size
-    return {side for side, on in (("left", x <= 0), ("right", x >= cols - 1),
-                                  ("top", y <= 0), ("bottom", y >= lines - 1)) if on}
+    last_col, last_line = cols - 1, lines - 1
+    sides = set()
+    if x <= margin:
+        sides.add("left")
+    if x >= last_col - margin:
+        sides.add("right")
+    if y <= margin:
+        sides.add("top")
+    if y >= last_line - margin:
+        sides.add("bottom")
+    return sides
 
 
 def drop_target(rects: dict, me: str, cell: tuple, size: tuple, side: "str | None") -> "str | None":
     """The pane just past `side` of `me`, level with `cell`; None if there's none."""
     if side is None or me not in rects:
         return None
-    x0, y0, w, h = rects[me]
-    (cx, cy), (cols, lines) = cell, size
-    px = x0 + (cx + .5) / max(cols, 1) * w
-    py = y0 + (cy + .5) / max(lines, 1) * h
-    if side == "right":
-        px = x0 + w + NUDGE
-    elif side == "left":
-        px = x0 - NUDGE
-    elif side == "bottom":
-        py = y0 + h + NUDGE
-    else:
-        py = y0 - NUDGE
-    for block, (bx, by, bw, bh) in rects.items():
-        if block != me and bx <= px < bx + bw and by <= py < by + bh:
+    mine = Rect(*rects[me])
+    point = mine.just_past(side, mine.cell_middle(cell, size))
+    for block, rect in rects.items():
+        if block != me and Rect(*rect).contains(point):
             return block
     return None
+
+
+def first_target(rects: dict, me: str, cell: tuple, size: tuple, sides: Iterable[str]) -> "str | None":
+    """The pane past the first of `sides`, in SIDES order, that has one."""
+    for side in SIDES:
+        if side in sides:
+            target = drop_target(rects, me, cell, size, side)
+            if target:
+                return target
+    return None
+
+
+class Layout:
+    """The pane rects for one press, read from Rex on a thread."""
+
+    def __init__(self):
+        self.rects = None
+        self.ready = threading.Event()  # set when the fetch is done
+
+    @classmethod
+    def fetch(cls, link: "object") -> "Layout":
+        layout = cls()
+        threading.Thread(target=layout._read, args=(link,), daemon=True).start()
+        return layout
+
+    def _read(self, link: "object"):
+        view = link.view()
+        self.rects = layout_rects(view, link.me) if view else None
+        self.ready.set()
 
 
 class Drag:
@@ -96,57 +171,71 @@ class Drag:
 
     def __init__(self, link: "object"):
         self.link = link
-        self.path = None     # the pressed row's path while a drag is armed
-        self.left = False    # the pointer has been past an edge in this drag
-        self.side = None     # the side reached last that has a pane past it
-        self.ready = threading.Event()  # set when the layout fetch is done
+        self.path = None       # the pressed row's path while a drag is armed
+        self.layout = Layout()  # each press fetches its own
+
+    @property
+    def ready(self) -> threading.Event:
+        """Set once the layout fetched at the last press is in."""
+        return self.layout.ready
 
     def press(self, path: str, cell: tuple, size: tuple):
         """Arm a drag of `path`, pressed at `cell` in a pane of `size`."""
         if not (self.link.rex and self.link.me):
             return  # outside Rex there's nowhere to drop
         self.path, self.start, self.size = path, cell, size
-        self.left, self.side, self.focused = False, None, None
-        self.seen = set()
-        # Sides within a cell of the press count only once the pointer moves away.
-        x, y = cell
-        self.near = edges(cell, size) | edges((x - 1, y - 1), size) | edges((x + 1, y + 1), size)
-        self.got, self.ready = {}, threading.Event()
-        threading.Thread(target=self.fetch, args=(self.got, self.ready), daemon=True).start()
-
-    def fetch(self, got: dict, ready: threading.Event):
-        """Read the layout on a thread; a newer press has its own `got`."""
-        view = self.link.view()
-        got["rects"] = layout_rects(view, self.link.me) if view else None
-        ready.set()
+        self.been_out = False  # the pointer has been past an edge in this drag
+        self.side = None       # the side reached last that has a pane past it
+        self.focused = None    # the pane this drag last asked Rex to focus
+        self.seen = set()      # the sides the pointer was on at the last motion
+        # The tree's own edge cells look the same as "past it", so sides next
+        # to the press wait until the pointer moves away.
+        self.near = edges(cell, size, margin=NEAR)
+        self.layout = Layout.fetch(self.link)
 
     def target(self, side: "str | None", cell: tuple) -> "str | None":
-        rects = self.got.get("rects")
+        rects = self.layout.rects
         return drop_target(rects, self.link.me, cell, self.size, side) if rects else None
 
     def open_side(self, side: str, cell: tuple) -> bool:
         """A pane lies past `side`, or the layout isn't in yet to say there's none."""
-        return self.got.get("rects") is None or self.target(side, cell) is not None
+        return self.layout.rects is None or self.target(side, cell) is not None
+
+    def first_open(self, sides: set, cell: tuple) -> "str | None":
+        """The first of `sides`, in SIDES order, with a pane past it."""
+        for side in SIDES:
+            if side in sides and self.open_side(side, cell):
+                return side
+        return None
+
+    def moved_away(self, cell: tuple) -> bool:
+        (x, y), (sx, sy) = cell, self.start
+        return abs(x - sx) > NEAR or abs(y - sy) > NEAR
 
     def motion(self, cell: tuple):
         """The pointer moved (clamped to the tree's pane) with the button held."""
         if self.path is None:
             return
-        x, y = cell
-        if self.near and (abs(x - self.start[0]) > 1 or abs(y - self.start[1]) > 1):
+        if self.moved_away(cell):
             self.near = set()
-        now = edges(cell, self.size) - self.near
+        reached = edges(cell, self.size) - self.near
         # A newly reached side becomes the last one, unless nothing is past it.
         # Two at once (a corner in one move) go by SIDES order, as everywhere else.
-        self.side = next((s for s in SIDES if s in now - self.seen and self.open_side(s, cell)), self.side)
-        if self.side not in now:
-            self.side = next((s for s in SIDES if s in now and self.open_side(s, cell)), None)
-        self.seen = now
-        self.left = self.left or self.side is not None
+        newly = self.first_open(reached - self.seen, cell)
+        if newly:
+            self.side = newly
+        elif self.side not in reached:
+            self.side = self.first_open(reached, cell)
+        self.seen = reached
+        self.been_out = self.been_out or self.side is not None
+        self.aim(cell)
+
+    def aim(self, cell: tuple):
+        """Focus the pane the pointer points at; back inside, that's the tree again."""
         if self.side:
             want = self.target(self.side, cell)
-        elif self.left:
-            want = self.link.me  # back inside after being out: focus returns to the tree
+        elif self.been_out:
+            want = self.link.me
         else:
             want = None
         if want and want != self.focused:
@@ -160,20 +249,18 @@ class Drag:
         self.motion(cell)
         path, self.path = self.path, None
         if self.side is not None:
-            self.link.drop(partial(self.drop, path, cell, self.size, self.side, self.got, self.ready))
+            self.link.drop(partial(self.drop, path, cell, self.size, self.side, self.layout))
 
-    def drop(self, path: str, cell: tuple, size: tuple, side: str, got: dict,
-             ready: threading.Event) -> "str | None":
+    def drop(self, path: str, cell: tuple, size: tuple, side: str, layout: Layout) -> "str | None":
         """Runs on the link's worker: focus the target and paste the path there."""
         link = self.link
-        ready.wait(LAYOUT_WAIT)
-        rects = got.get("rects")
+        layout.ready.wait(LAYOUT_WAIT)
+        rects = layout.rects
         if not rects:
             return "Couldn't read the layout"
         target = drop_target(rects, link.me, cell, size, side)
         if target is None:  # the side was picked before the layout came in
-            target = next(filter(None, (drop_target(rects, link.me, cell, size, s)
-                                        for s in SIDES if s in edges(cell, size))), None)
+            target = first_target(rects, link.me, cell, size, edges(cell, size))
         if target is None:
             link.focus_now(link.me)
             return None
@@ -202,19 +289,26 @@ class RexLink:
         if rex and me:
             threading.Thread(target=self.work, name="drag", daemon=True).start()
 
-    def run(self, *args: str) -> "subprocess.CompletedProcess | None":
+    def run(self, *args: str) -> "str | None":
+        """Rex's output for `args`, or None if it failed or didn't answer."""
         try:
             # Output is captured: anything rex prints would land on the tree.
-            return subprocess.run([self.rex, *args], capture_output=True, text=True,
+            done = subprocess.run([self.rex, *args], capture_output=True, text=True,
                                   stdin=subprocess.DEVNULL, timeout=TIMEOUT)
         except (OSError, subprocess.TimeoutExpired):
             return None
+        return done.stdout if done.returncode == 0 else None
+
+    def api(self, method: str, params: str) -> "str | None":
+        return self.run("api", "call", "-s", self.me, method, params)
 
     def view(self) -> "dict | None":
         """The session's layout (session.view), or None if Rex can't say."""
-        r = self.run("api", "call", "-s", self.me, "session.view", "{}")
+        out = self.api("session.view", "{}")
+        if out is None:
+            return None
         try:
-            view = json.loads(r.stdout) if r and r.returncode == 0 else None
+            view = json.loads(out)
         except ValueError:
             return None
         return view if isinstance(view, dict) else None
@@ -228,27 +322,30 @@ class RexLink:
         self.todo.put(("drop", job))
 
     def focus_now(self, block: str) -> bool:
-        r = self.run("focus", block)
-        return bool(r and r.returncode == 0)
+        return self.run("focus", block) is not None
 
     def paste(self, block: str, text: str) -> bool:
         """Paste `text` into `block` as if typed with bracketed paste; nothing is submitted."""
         event = {"block_id": block, "event": {"type": "paste", "payload": {"text": text}}}
-        r = self.run("api", "call", "-s", self.me, "block.event", json.dumps(event))
-        return bool(r and r.returncode == 0)
+        return self.api("block.event", json.dumps(event)) is not None
+
+    def focus_queued(self) -> bool:
+        """A focus request is waiting, so an older one would only be overridden."""
+        with self.todo.mutex:
+            return any(kind == "focus" for kind, _ in self.todo.queue)
 
     def work(self):
         while True:
             kind, arg = self.todo.get()
             try:
                 if kind == "drop":
-                    msg = arg()
-                    if msg:
-                        self.messages.put(msg)
-                else:
-                    with self.todo.mutex:
-                        newer = any(k == "focus" for k, _ in self.todo.queue)
-                    if not newer:
-                        self.focus_now(arg)
+                    self.run_drop(arg)
+                elif not self.focus_queued():
+                    self.focus_now(arg)
             except Exception:
                 errlog.log("tree, drag", traceback.format_exc())
+
+    def run_drop(self, job: "Callable[[], str | None]"):
+        message = job()
+        if message:
+            self.messages.put(message)

@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import traceback
+from typing import Callable
 from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -933,8 +934,15 @@ PALETTE = {
     CONFLICT: (203, curses.COLOR_MAGENTA),
     DELETED: (245, curses.COLOR_WHITE),
 }
-DIM, HEAD, DIFF_ADD, DIFF_DEL, DIFF_HUNK = 20, 21, 22, 23, 24
-DRAGGED = 25  # the row you're holding while dragging it out: bold black on yellow
+# More colour pairs, numbered after the palette's. DRAGGED is the row you're
+# holding while dragging it out: bold black on yellow.
+DIM, HEAD, DIFF_ADD, DIFF_DEL, DIFF_HUNK, DRAGGED = 20, 21, 22, 23, 24, 25
+
+# xterm mouse tracking modes. The terminal keeps one at a time, and turning any
+# of them off (?1003l) turns the mouse off entirely, clicks too: so frex only
+# ever switches from one to the other.
+MOUSE_BUTTON_EVENTS = "\x1b[?1002h"  # clicks, plus motion while a button is held
+MOUSE_ANY_MOTION = "\x1b[?1003h"  # clicks, plus every move of the pointer
 
 LEGEND = [
     (ADDED, "added"), (MODIFIED, "modified"), (UNVERSIONED, "unversioned"),
@@ -1041,9 +1049,8 @@ class App:
         curses.curs_set(0)
         curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
         curses.mouseinterval(0)
-        # Button-event tracking: clicks, plus motion while a button is held, so a
-        # row can be dragged out of the tree.
-        sys.stdout.write("\x1b[?1002h")
+        # Motion while a button is held, so a row can be dragged out of the tree.
+        sys.stdout.write(MOUSE_BUTTON_EVENTS)
         self.scr.timeout(150)
         # Bracketed paste: a file dropped from Finder arrives as one paste of its
         # path, instead of keystrokes ("/" would open Go to File).
@@ -1634,11 +1641,8 @@ class App:
         self.track_motion(True)
 
     def track_motion(self, on: bool):
-        # The terminal keeps one mouse tracking setting: turning any mode off
-        # (?1003l) turns the mouse off entirely, clicks too. So motion ends by
-        # going back to button-event tracking (1002: clicks, and motion only
-        # while a button is held, which dragging a row out needs).
-        sys.stdout.write("\x1b[?1003h" if on else "\x1b[?1002h")
+        # Motion ends by going back to button events, which dragging a row out needs.
+        sys.stdout.write(MOUSE_ANY_MOTION if on else MOUSE_BUTTON_EVENTS)
         sys.stdout.flush()
 
     def end_drop(self):
@@ -1790,9 +1794,14 @@ class App:
             self.aim_drop(x, y)
             if bstate & curses.REPORT_MOUSE_POSITION:
                 return  # just the move; a click goes on as a click
-        if self.drag.path is not None and bstate & (curses.REPORT_MOUSE_POSITION | curses.BUTTON1_RELEASED):
-            self.drag_event(x, y, bstate)
-            return
+        if self.drag.path is not None:
+            # A row is held: moving and letting go belong to the drag.
+            if bstate & curses.BUTTON1_RELEASED:
+                self.drag_step(self.drag.release, (x, y))
+                return
+            if bstate & curses.REPORT_MOUSE_POSITION:
+                self.drag_step(self.drag.motion, (x, y))
+                return
         if bstate & curses.BUTTON4_PRESSED:
             if self.preview and x >= self.tree_width():
                 self.preview_scroll = max(0, self.preview_scroll - 3)
@@ -1827,18 +1836,14 @@ class App:
             self.sel = i
             self.last_click = (i, now)
         if self.drop is None and bstate & curses.BUTTON1_PRESSED:
+            # Any press may be the start of dragging the row out.
             h, w = self.scr.getmaxyx()
-            self.drag_event(x, y, bstate, path, (w, h))
+            self.drag_step(self.drag.press, path, (x, y), (w, h))
 
-    def drag_event(self, x: int, y: int, bstate: int, path: str = "", size: tuple = (0, 0)):
+    def drag_step(self, step: "Callable[..., None]", *args: object):
         """Hand a press, motion or release to the drag; a failure there is only a message."""
         try:
-            if bstate & curses.BUTTON1_PRESSED:
-                self.drag.press(path, (x, y), size)
-            elif bstate & curses.BUTTON1_RELEASED:
-                self.drag.release((x, y))
-            else:
-                self.drag.motion((x, y))
+            step(*args)
         except Exception:
             self.drag.path = None
             errlog.log("tree, drag", traceback.format_exc())
@@ -1964,15 +1969,15 @@ class App:
         for y, row in enumerate(self.rows[self.top:self.top + hgt], start=1):
             kind, code = st.of(row.rel, row.is_dir)
             attr = self.attr.get(kind, 0) if kind is not None else 0
+            held = self.drag.path == row.path  # being dragged out
+            selected = self.top + y - 1 == self.sel
+            if held:
+                attr = self.attr.get(DRAGGED, curses.A_REVERSE)
+            elif selected:
+                attr |= curses.A_REVERSE
             # A bar: the row's colours fill it edge to edge, and everything on it
             # (icon, line counts) takes them, not its own.
-            bar = True
-            if self.drag.path == row.path:
-                attr = self.attr.get(DRAGGED, curses.A_REVERSE)  # held for dragging out
-            elif self.top + y - 1 == self.sel:
-                attr |= curses.A_REVERSE
-            else:
-                bar = False
+            bar = held or selected
             if bar:
                 # Fill with the row's own colours, so the bar is one colour from
                 # edge to edge, not the name's colour on a default-coloured bar.
