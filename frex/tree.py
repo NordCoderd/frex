@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -980,6 +981,8 @@ class App:
         self.tree.show_ignored = load_settings().get("show_ignored", True)
         self.line_counts = load_settings().get("line_counts", True)
         self.viewer = Viewer(follow)
+        # Press a row and drag it out across an edge: its path lands in the pane there.
+        self.drag = drag.Drag(drag.RexLink(self.viewer.bin, self.viewer.me))
         self.rows = []
         self.sel = 0
         self.top = 0
@@ -1037,6 +1040,9 @@ class App:
         curses.curs_set(0)
         curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
         curses.mouseinterval(0)
+        # Button-event tracking: clicks, plus motion while a button is held, so a
+        # row can be dragged out of the tree.
+        sys.stdout.write("\x1b[?1002h")
         self.scr.timeout(150)
         # Bracketed paste: a file dropped from Finder arrives as one paste of its
         # path, instead of keystrokes ("/" would open Go to File).
@@ -1299,10 +1305,19 @@ class App:
         self.preview_diff = state.get("preview_diff", False)
         self.rebuild(keep=state.get("sel"))
 
+    def show_drag_messages(self):
+        """What became of a drop: the worker can't draw, so it leaves a message."""
+        while True:
+            try:
+                self.say(self.drag.link.messages.get_nowait())
+            except queue.Empty:
+                break
+
     def poll(self):
         if self.code.ready():
             self.restart()
         self.width.tick()
+        self.show_drag_messages()
         while True:
             try:
                 msg = self.inbox.get_nowait()
@@ -1618,8 +1633,9 @@ class App:
     def track_motion(self, on: bool):
         # The terminal keeps one mouse tracking setting: turning any mode off
         # (?1003l) turns the mouse off entirely, clicks too. So motion ends by
-        # going back to plain click tracking (1000, what curses asked for).
-        sys.stdout.write("\x1b[?1003h" if on else "\x1b[?1000h")
+        # going back to button-event tracking (1002: clicks, and motion only
+        # while a button is held, which dragging a row out needs).
+        sys.stdout.write("\x1b[?1003h" if on else "\x1b[?1002h")
         sys.stdout.flush()
 
     def end_drop(self):
@@ -1771,6 +1787,9 @@ class App:
             self.aim_drop(x, y)
             if bstate & curses.REPORT_MOUSE_POSITION:
                 return  # just the move; a click goes on as a click
+        if self.drag.path is not None and bstate & (curses.REPORT_MOUSE_POSITION | curses.BUTTON1_RELEASED):
+            self.drag_event(x, y, bstate)
+            return
         if bstate & curses.BUTTON4_PRESSED:
             if self.preview and x >= self.tree_width():
                 self.preview_scroll = max(0, self.preview_scroll - 3)
@@ -1788,6 +1807,8 @@ class App:
         i = self.top + y - 1
         if y < 1 or i >= len(self.rows) or x >= self.tree_width():
             return
+        # Read before the click: toggling a folder rebuilds the rows.
+        path = self.rows[i].path
         last, at = self.last_click
         now = time.time()
         if i == self.sel and last == i and now - at < 0.6:
@@ -1802,6 +1823,25 @@ class App:
         else:
             self.sel = i
             self.last_click = (i, now)
+        if self.drop is None and bstate & curses.BUTTON1_PRESSED:
+            h, w = self.scr.getmaxyx()
+            self.drag_event(x, y, bstate, path, (w, h))
+
+    def drag_event(self, x: int, y: int, bstate: int, path: str = "", size: tuple = (0, 0)):
+        """Hand a press, motion or release to the drag; a failure there is only a message."""
+        try:
+            if bstate & curses.BUTTON1_PRESSED:
+                self.drag.press(path, (x, y), size)
+            elif bstate & curses.BUTTON1_RELEASED:
+                msg = self.drag.release((x, y))
+                if msg:
+                    self.say(msg)
+            else:
+                self.drag.motion((x, y))
+        except Exception:
+            self.drag.path = None
+            errlog.log("tree, drag", traceback.format_exc())
+            self.say("Drag failed")
 
     # -- drawing -----------------------------------------------------------
 

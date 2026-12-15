@@ -832,5 +832,96 @@ class RexLinkCalls(unittest.TestCase):
             self.assertIn("ZeroDivisionError", f.read())
 
 
+class FakeDrag:
+    """Records what the tree tells the drag."""
+
+    def __init__(self):
+        self.calls, self.path, self.answer = [], None, None
+        self.link = type("L", (), {"messages": __import__("queue").Queue()})()
+
+    def press(self, path, cell, size):
+        self.calls.append(("press", path, cell, size))
+        self.path = path
+
+    def motion(self, cell):
+        self.calls.append(("motion", cell))
+
+    def release(self, cell):
+        self.calls.append(("release", cell))
+        self.path = None
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+class DragFromTree(unittest.TestCase):
+    def setUp(self):
+        app = self.app = t.App.__new__(t.App)
+        app.scr = Screen(24, 40)
+        app.rows = [t.Row("/p/src", "src", 0, True), t.Row("/p/src/a.py", "src/a.py", 1, False)]
+        app.top = app.sel = 0
+        app.last_click, app.drop, app.preview, app.msg = (None, 0), None, False, ""
+        app.drag = FakeDrag()
+        app.opened, app.toggled = [], []
+        app.activate = lambda row: app.opened.append(row.path)
+
+        def toggle(row):   # like the real one: rebuilding replaces the rows
+            app.toggled.append(row.path)
+            app.rows = [t.Row("/p/other", "other", 0, False)] + app.rows
+        app.toggle = toggle
+        self.real = t.curses.getmouse
+        self.addCleanup(setattr, t.curses, "getmouse", self.real)
+
+    def mouse(self, x, y, bstate):
+        t.curses.getmouse = lambda: (0, x, y, 0, bstate)
+        self.app.mouse()
+
+    def test_press_motion_release_go_to_the_drag(self):
+        self.app.drag.answer = "Drop cancelled"
+        self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
+        self.mouse(39, 2, t.curses.REPORT_MOUSE_POSITION)
+        self.mouse(39, 2, t.curses.BUTTON1_RELEASED)
+        self.assertEqual(self.app.drag.calls, [("press", "/p/src/a.py", (10, 2), (40, 24)),
+                                               ("motion", (39, 2)), ("release", (39, 2))])
+        self.assertEqual(self.app.sel, 1)                      # the press still selects the row
+        self.assertEqual(self.app.msg, "Drop cancelled")
+
+    def test_click_still_opens_on_double_click(self):
+        for _ in range(2):
+            self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
+            self.mouse(10, 2, t.curses.BUTTON1_RELEASED)
+        self.assertEqual(self.app.opened, ["/p/src/a.py"])
+
+    def test_arrow_click_toggles_and_drags_the_row_it_was(self):
+        self.mouse(0, 1, t.curses.BUTTON1_PRESSED)
+        self.assertEqual(self.app.toggled, ["/p/src"])
+        self.assertEqual(self.app.drag.calls[0][1], "/p/src")   # not the row toggle moved there
+
+    def test_no_drag_while_a_finder_drop_waits(self):
+        self.app.drop = {"paths": ["/x"], "aimed": True}
+        self.app.copy_drop = lambda: None
+        self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
+        self.assertEqual(self.app.drag.calls, [])
+
+    def test_motion_without_a_drag_does_nothing(self):
+        self.mouse(10, 2, t.curses.REPORT_MOUSE_POSITION)
+        self.assertEqual(self.app.drag.calls, [])
+
+    def test_messages_from_the_worker_are_shown(self):
+        self.app.drag.link.messages.put("Pasted a.py into the next pane")
+        self.app.show_drag_messages()
+        self.assertEqual(self.app.msg, "Pasted a.py into the next pane")
+
+    def test_failed_drag_call_never_raises(self):   # Review Focus 5
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state)
+        self.addCleanup(os.environ.pop, "XDG_STATE_HOME", None)
+        os.environ["XDG_STATE_HOME"] = state
+        self.app.drag.answer = RuntimeError("rex went away")
+        self.mouse(10, 2, t.curses.BUTTON1_PRESSED)
+        self.mouse(39, 2, t.curses.BUTTON1_RELEASED)
+        self.assertEqual(self.app.msg, "Drag failed")
+
+
 if __name__ == "__main__":
     unittest.main()
