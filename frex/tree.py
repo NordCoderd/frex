@@ -26,12 +26,15 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import icons  # noqa: E402  (next to this file)
 import keys  # noqa: E402
+import drag  # noqa: E402
 import errlog  # noqa: E402
+import clipboard  # noqa: E402
 from gitbin import GIT  # noqa: E402
 
 # ---------------------------------------------------------------- git status
@@ -930,7 +933,8 @@ PALETTE = {
     CONFLICT: (203, curses.COLOR_MAGENTA),
     DELETED: (245, curses.COLOR_WHITE),
 }
-DIM, HEAD, DIFF_ADD, DIFF_DEL, DIFF_HUNK = 20, 21, 22, 23, 24
+DIM, HEAD, DIFF_ADD, DIFF_DEL, DIFF_HUNK, DRAGGED = 20, 21, 22, 23, 24, 25
+MOUSE_BUTTON_EVENTS, MOUSE_ANY_MOTION = "\x1b[?1002h", "\x1b[?1003h"  # xterm modes; never ?1003l, it stops clicks too
 
 LEGEND = [
     (ADDED, "added"), (MODIFIED, "modified"), (UNVERSIONED, "unversioned"),
@@ -978,6 +982,7 @@ class App:
         self.tree.show_ignored = load_settings().get("show_ignored", True)
         self.line_counts = load_settings().get("line_counts", True)
         self.viewer = Viewer(follow)
+        self.drag = drag.Drag(drag.RexLink(self.viewer.bin, self.viewer.me))
         self.rows = []
         self.sel = 0
         self.top = 0
@@ -1035,6 +1040,7 @@ class App:
         curses.curs_set(0)
         curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
         curses.mouseinterval(0)
+        sys.stdout.write(MOUSE_BUTTON_EVENTS)
         self.scr.timeout(150)
         # Bracketed paste: a file dropped from Finder arrives as one paste of its
         # path, instead of keystrokes ("/" would open Go to File).
@@ -1056,6 +1062,8 @@ class App:
             curses.init_pair(n, c256 if rich else c8, -1)
             self.attr[n] = curses.color_pair(n)
         self.attr[DIM] |= curses.A_DIM if not rich else 0
+        curses.init_pair(DRAGGED, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        self.attr[DRAGGED] = curses.color_pair(DRAGGED) | curses.A_BOLD
         self.attr[CONFLICT] |= curses.A_BOLD
         self.rich = rich
         self.icon_pairs = {}
@@ -1297,10 +1305,15 @@ class App:
         self.preview_diff = state.get("preview_diff", False)
         self.rebuild(keep=state.get("sel"))
 
+    def show_drag_messages(self):
+        while not self.drag.link.messages.empty():  # the drag's worker can't draw
+            self.say(self.drag.link.messages.get_nowait())
+
     def poll(self):
         if self.code.ready():
             self.restart()
         self.width.tick()
+        self.show_drag_messages()
         while True:
             try:
                 msg = self.inbox.get_nowait()
@@ -1414,6 +1427,10 @@ class App:
             self.edit_file(row)
         elif act == "diff" and row:
             self.show_diff(row)
+        elif act == "copy_path" and row:  # to the clipboard here, and via the terminal where you sit
+            clipboard.clipboard_set(row.path)
+            print(clipboard.osc52(row.path), end="", flush=True)
+            self.say("Copied " + row.path)
         elif act == "preview":
             self.preview = not self.preview
         elif act == "preview_diff":
@@ -1612,10 +1629,7 @@ class App:
         self.track_motion(True)
 
     def track_motion(self, on: bool):
-        # The terminal keeps one mouse tracking setting: turning any mode off
-        # (?1003l) turns the mouse off entirely, clicks too. So motion ends by
-        # going back to plain click tracking (1000, what curses asked for).
-        sys.stdout.write("\x1b[?1003h" if on else "\x1b[?1000h")
+        sys.stdout.write(MOUSE_ANY_MOTION if on else MOUSE_BUTTON_EVENTS)
         sys.stdout.flush()
 
     def end_drop(self):
@@ -1760,6 +1774,9 @@ class App:
             self.aim_drop(x, y)
             if bstate & curses.REPORT_MOUSE_POSITION:
                 return  # just the move; a click goes on as a click
+        if self.drag.path is not None and bstate & (curses.BUTTON1_RELEASED | curses.REPORT_MOUSE_POSITION):
+            self.drag_step(self.drag.release if bstate & curses.BUTTON1_RELEASED else self.drag.motion, (x, y))
+            return
         if bstate & curses.BUTTON4_PRESSED:
             if self.preview and x >= self.tree_width():
                 self.preview_scroll = max(0, self.preview_scroll - 3)
@@ -1777,6 +1794,7 @@ class App:
         i = self.top + y - 1
         if y < 1 or i >= len(self.rows) or x >= self.tree_width():
             return
+        path = self.rows[i].path  # before the click: toggling a folder rebuilds the rows
         last, at = self.last_click
         now = time.time()
         if i == self.sel and last == i and now - at < 0.6:
@@ -1791,6 +1809,16 @@ class App:
         else:
             self.sel = i
             self.last_click = (i, now)
+        if self.drop is None and bstate & curses.BUTTON1_PRESSED:  # any press may start a drag
+            self.drag_step(self.drag.press, path, (x, y), self.scr.getmaxyx()[::-1])
+
+    def drag_step(self, step: "object", *args: object):
+        try:
+            step(*args)
+        except Exception:
+            self.drag.path = None
+            errlog.log("tree, drag", traceback.format_exc())
+            self.say("Drag failed")
 
     # -- drawing -----------------------------------------------------------
 
@@ -1912,8 +1940,8 @@ class App:
         for y, row in enumerate(self.rows[self.top:self.top + hgt], start=1):
             kind, code = st.of(row.rel, row.is_dir)
             attr = self.attr.get(kind, 0) if kind is not None else 0
-            if self.top + y - 1 == self.sel:
-                attr |= curses.A_REVERSE
+            if selected := (held := self.drag.path == row.path) or self.top + y - 1 == self.sel:  # held: dragged out
+                attr = self.attr.get(DRAGGED, curses.A_REVERSE) if held else attr | curses.A_REVERSE
                 # Fill with the row's own colours, so the bar is one colour from
                 # edge to edge, not the name's colour on a default-coloured bar.
                 self.put(y, 0, " " * width, attr, width)
@@ -1928,9 +1956,9 @@ class App:
             if glyph:
                 # Selected: the icon takes the row's colours. Reversing its own
                 # colour would paint a block of it behind the glyph.
-                icon_attr = attr if attr & curses.A_REVERSE else (gattr or attr)
+                icon_attr = attr if selected else (gattr or attr)
                 self.put(y, len(lead), glyph, icon_attr, width - 3 - len(lead))
-                if not attr & curses.A_REVERSE:
+                if not selected:
                     self.exact_icon(y, len(lead), glyph, width - 3)
             x = len(lead) + len(glyph)
             # A long name stops a column short of the git code and ends in …,
@@ -1946,7 +1974,6 @@ class App:
                 text = (plus + " " + minus).strip()
                 sx = width - 4 - len(text)
                 if sx > x + len(name):  # only beside the name, never over it
-                    selected = attr & curses.A_REVERSE
                     self.put(y, sx, plus, attr if selected else self.attr.get(DIFF_ADD, 0), len(plus))
                     if minus:
                         self.put(y, sx + len(text) - len(minus), minus,
@@ -1956,7 +1983,7 @@ class App:
                 size = self.sizes.of(row.path)
                 sx = width - 4 - len(size) if size else 0
                 if size and sx > x + len(name):
-                    self.put(y, sx, size, attr if attr & curses.A_REVERSE else self.attr.get(DIM, 0), len(size))
+                    self.put(y, sx, size, attr if selected else self.attr.get(DIM, 0), len(size))
             if code:
                 self.put(y, width - 3, code, attr, 3)
 
